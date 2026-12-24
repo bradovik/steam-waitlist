@@ -42,7 +42,7 @@ Download the latest prebuilt binary for your platform from the **GitHub Releases
 Make sure you have the [Rust toolchain](https://rustup.rs) installed.
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/waitlist.git
+git clone https://github.com/bradovik/waitlist.git
 cd waitlist
 cargo run --release
 ```
@@ -70,6 +70,6 @@ sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libvul
 
 - **100% local**: Waitlist never asks for your Steam password, cookies, or API keys.
 - Only queries public endpoints: Steam Store API, `IWishlistService/GetWishlist/v1` (public wishlists), CheapShark public API, and open exchange rates.
-- Licensed under the [MIT License](LICENSE).
+- Created by **[Bradovik](https://github.com/bradovik)** · Licensed under the [MIT License](LICENSE).
 
 *Waitlist is an independent open-source project and is not affiliated with Valve Corporation or Steam.*
