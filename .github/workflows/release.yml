@@ -11,25 +11,15 @@ permissions:
 
 jobs:
   build-macos:
-    name: macOS (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-            runner: macos-latest
-          - arch: x64
-            target: x86_64-apple-darwin
-            runner: macos-latest
+    name: macOS (arm64 + x64)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (arm64 + x64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -37,22 +27,24 @@ jobs:
       - name: Install cargo-bundle
         run: cargo install cargo-bundle --locked
 
-      - name: Build macOS bundle
-        run: cargo bundle --release --target ${{ matrix.target }}
-
-      - name: Prepare release archive
+      - name: Build macOS Apple Silicon (arm64) & Intel (x64)
         run: |
           mkdir -p dist
-          if [ -f "target/${{ matrix.target }}/release/bundle/dmg/Waitlist.dmg" ]; then
-            cp "target/${{ matrix.target }}/release/bundle/dmg/Waitlist.dmg" "dist/Waitlist-macos-${{ matrix.arch }}.dmg"
-          fi
-          cd "target/${{ matrix.target }}/release/bundle/osx"
-          zip -r "../../../../../dist/Waitlist-macos-${{ matrix.arch }}.zip" Waitlist.app
+          for pair in "arm64:aarch64-apple-darwin" "x64:x86_64-apple-darwin"; do
+            arch="${pair%%:*}"
+            target="${pair##*:}"
+            echo "=== Building macOS $arch ($target) ==="
+            cargo bundle --release --target "$target"
+            if [ -f "target/$target/release/bundle/dmg/Waitlist.dmg" ]; then
+              cp "target/$target/release/bundle/dmg/Waitlist.dmg" "dist/Waitlist-macos-$arch.dmg"
+            fi
+            (cd "target/$target/release/bundle/osx" && zip -r "../../../../../dist/Waitlist-macos-$arch.zip" Waitlist.app)
+          done
 
-      - name: Upload macOS artifact
+      - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: waitlist-macos-${{ matrix.arch }}
+          name: waitlist-macos
           path: dist/*
 
   build-windows:
