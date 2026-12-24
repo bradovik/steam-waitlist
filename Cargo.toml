@@ -17,6 +17,11 @@ ureq = { version = "2", features = ["json"] }
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = "0.19"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Workaround: gpui 0.2.2 pulls an older `xattr` crate that expects `libc::ENOATTR` on Linux,
+# which was removed in libc 0.2.190+.
+libc = ">=0.2.150, <0.2.190"
+
 [package.metadata.bundle]
 name = "Waitlist"
 identifier = "com.waitlist.app"
