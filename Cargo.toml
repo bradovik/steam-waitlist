@@ -1,0 +1,26 @@
+[package]
+name = "waitlist"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Fast, native Steam wishlist & price drop tracker built with Rust and GPUI."
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "5"
+gpui = "0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tray-icon = "0.19"
+
+[package.metadata.bundle]
+name = "Waitlist"
+identifier = "com.waitlist.app"
+icon = ["assets/icon.png"]
+version = "0.1.0"
+short_description = "Fast, native Steam wishlist & price drop tracker"
+category = "public.app-category.utilities"

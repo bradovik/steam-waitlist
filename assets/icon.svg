@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Deep dark-slate to obsidian vertical gradient (original Waitlist identity, harmonizes with macOS Dock) -->
+    <linearGradient id="wlBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1b3452"/>
+      <stop offset="50%" stop-color="#132236"/>
+      <stop offset="100%" stop-color="#0b121e"/>
+    </linearGradient>
+
+    <!-- Soft ambient cyan glow at top -->
+    <radialGradient id="topGlow" cx="50%" cy="15%" r="60%">
+      <stop offset="0%" stop-color="#38b0ff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#132236" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Crisp silver-white ribbon gradient for the stylized W + price-drop chart -->
+    <linearGradient id="wGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#cbe7ff"/>
+    </linearGradient>
+
+    <!-- Vibrant lime-green accent for the price-drop down-trend arrow -->
+    <linearGradient id="dropGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#d4ff3b"/>
+      <stop offset="100%" stop-color="#7ab81e"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed background (clipped to native macOS squircle by make_icon.swift) -->
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#wlBg)"/>
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#topGlow)"/>
+
+  <!-- Subtle minimalist price-chart grid lines in background -->
+  <line x1="160" y1="320" x2="864" y2="320" stroke="#66c0f4" stroke-opacity="0.10" stroke-width="4"/>
+  <line x1="160" y1="512" x2="864" y2="512" stroke="#66c0f4" stroke-opacity="0.10" stroke-width="4"/>
+  <line x1="160" y1="704" x2="864" y2="704" stroke="#66c0f4" stroke-opacity="0.10" stroke-width="4"/>
+
+  <!-- 100% original Waitlist mark: bold geometric "W" whose final stroke drops into a glowing lime price-drop arrow -->
+  <!-- Left & middle strokes of the W -->
+  <path d="M 196 310 L 328 690 L 494 420 L 642 640"
+        fill="none" stroke="url(#wGrad)" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Final downward price-drop leg + arrowhead in iconic lime green -->
+  <path d="M 642 640 L 796 486"
+        fill="none" stroke="url(#wGrad)" stroke-width="88" stroke-linecap="round" stroke-linejoin="round" opacity="0.22"/>
+  <path d="M 594 568 L 764 738"
+        fill="none" stroke="url(#dropGrad)" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 636 742 L 774 742 L 774 604"
+        fill="none" stroke="url(#dropGrad)" stroke-width="76" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Subtle glowing data-point dot at the peak -->
+  <circle cx="494" cy="420" r="24" fill="#66c0f4"/>
+</svg>

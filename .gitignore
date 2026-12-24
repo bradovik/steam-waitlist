@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# macOS / OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+
+# Temporary icon generation artifacts
+assets/icon_raw.png
+assets/*.iconset/
+assets/*.icns
+
+# Local app data / backups
+/data
+*.tmp
+waitlist-*.json
