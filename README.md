@@ -1,45 +1,78 @@
-# Waitlist
+<div align="center">
 
-**Stop paying full price.** A fast, native, GPU-accelerated Steam wishlist & price drop tracker built in **Rust** with **GPUI**.
+<p align="center">
+  <img src="assets/logo_transparent.svg" alt="Waitlist Logo" width="76" height="76" valign="middle" />
+  <br />
+  <h1>Waitlist</h1>
+</p>
 
-No login, no Steam API key, no Electron bloat — just a lightweight native desktop app for **macOS (Apple Silicon & Intel)**, **Windows**, and **Linux**.
+<p align="center">
+  <strong>Stop paying full price. Know if a Steam sale is actually worth it — across your entire wishlist at once.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/bradovik/waitlist/releases/latest">
+    <img src="https://img.shields.io/github/v/release/bradovik/waitlist?style=flat-square&color=1a9fff&label=Release" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI-66c0f4?style=flat-square&logo=rust" alt="Rust + GPUI" />
+  <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-4c6b22?style=flat-square" alt="Platforms" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-beee11?style=flat-square" alt="MIT License" />
+  </a>
+</p>
+
+</div>
 
 ---
 
-## Features
+## 🎯 Why Waitlist?
 
-- **Steam-Native Look & Performance**: GPU-rendered desktop UI built with [GPUI](https://www.gpui.rs/) (the UI framework powering Zed), with responsive 1–2 column grid layout and smooth skeleton shimmer animations.
-- **Sync Your Steam Account (No API Key Required)**: Link your 17-digit `SteamID64` to automatically sync additions and removals from your public Steam wishlist.
-- **Add & Track Games Independently**: Search directly on the Steam Store to add or remove individual games at any time. Games not in your synced Steam wishlist are clearly tagged (`NOT ON WISHLIST`) and automatically promoted if you add them on Steam later.
-- **Fast Background Auto-Refresh**: Batches Steam `price_overview` requests (25 games per request) while preserving locally cached covers and metadata. Configurable interval (`5m`, `10m`, `30m`, `1h`, or `Off`).
-- **Historical Low Detection**: Tracks all-time low discounts via CheapShark and highlights games currently matching or beating their recorded best price (`★ BEST PRICE`).
-- **Native Desktop Notifications**: Get notified automatically when games go on sale or hit their all-time best price (macOS, Windows, and Linux).
-- **Menu Bar / System Tray & Background Mode**: Closing the window keeps Waitlist running quietly in the background (reopen anytime from the macOS Dock, macOS Menu Bar, or Windows System Tray).
-- **Favorites, Instant Search, Filters & Sorting**: Filter by `All`, `Favorites`, `On Sale`, `Best Price`, `50%+ Off`, `Not on Wishlist`, or `Free`, and sort by order, name, price, or discount.
-- **Multi-Region & Multi-Language**: Switch between 🇧🇷 Brasil (`BRL`), 🇺🇸 United States (`USD`), 🇪🇸 España (`EUR`), 🇬🇧 United Kingdom (`GBP`), and 🇯🇵 日本 (`JPY`) — UI language and Steam Store prices update automatically.
-- **Portable JSON Import / Export & Atomic Persistence**: Every progress step is saved atomically to disk, and you can export/import portable JSON backups anytime.
+Seeing a `-40%` badge on Steam feels tempting — until you realize the game was `-75%` a few months ago.
+
+While there are great websites that let you check historical lows **one game at a time**, **Waitlist** brings the best of both worlds together: it **syncs directly with your Steam Wishlist** and checks **every game's current price against its recorded all-time low in bulk**, giving you full control in a fast, native desktop app.
+
+- 🔍 **No more checking games one by one** — inspect your entire Steam wishlist at a glance.
+- 🏷️ **Instant deal verdict** — clearly distinguishes regular sales (Steam green) from games matching or beating their **★ Best Price** ever recorded.
+- 🎛️ **Total control** — add games outside your Steam wishlist, favorite your top picks, filter, sort, export backups, and get notified automatically when prices drop.
+- ⚡ **Truly native & lightweight** — GPU-accelerated desktop app built in **Rust + [GPUI](https://www.gpui.rs/)** (the UI framework behind Zed), with zero Electron overhead and zero login required.
 
 ---
 
-## Installation
+## ✨ Features
 
-Download the latest prebuilt binary for your platform from the **GitHub Releases** tab:
+- 🔄 **Automatic Steam Wishlist Sync (No API Key)** — Link your 17-digit `SteamID64` and Waitlist automatically syncs games added or removed on Steam on every refresh.
+- ➕ **Track Games Outside Your Wishlist** — Search directly on the Steam Store to add or remove individual games anytime. Off-wishlist games get a subtle badge and are automatically promoted if you later add them on Steam.
+- 🏆 **All-Time Low Detection (`★ BEST PRICE`)** — Compares live Steam discounts against recorded historical lows via CheapShark so you know immediately when a deal is truly worth buying.
+- ⏱️ **Fast Background Auto-Refresh** — Batches Steam `price_overview` requests (25 games per request) while preserving locally cached covers. Configurable interval (`5m`, `10m`, `30m`, `1h`, or `Off`).
+- 🔔 **Native Desktop Notifications** — Get alerted on **macOS, Windows, and Linux** whenever a game goes on sale or hits its all-time best price.
+- 🧭 **Menu Bar / System Tray & Background Mode** — Closing the window keeps Waitlist monitoring prices silently in the background. Reopen instantly from the macOS Dock, macOS Menu Bar, or Windows System Tray.
+- ⭐ **Favorites, Instant Search, Filters & Sorting** — Search your list in real time, filter by `Favorites`, `On Sale`, `Best Price`, `50%+ Off`, `Not on Wishlist`, or `Free`, and sort by order, name, price, or discount.
+- 🌍 **Multi-Region & Multi-Language** — Switch between 🇧🇷 **Brasil (BRL)**, 🇺🇸 **United States (USD)**, 🇪🇸 **España (EUR)**, 🇬🇧 **United Kingdom (GBP)**, and 🇯🇵 **日本 (JPY)** — both the UI language and Steam Store prices update automatically.
+- 💾 **Atomic Persistence & Portable Backups** — Saves progress safely to disk after every update and supports one-click JSON Import/Export.
 
-- **macOS (Apple Silicon / M1–M4)**: `Waitlist-macos-arm64.dmg`
-- **macOS (Intel)**: `Waitlist-macos-x64.dmg`
-- **Windows (x64)**: `Waitlist-windows-x64.zip`
-- **Linux (x64)**: `Waitlist-linux-x64.tar.gz`
+---
 
-> **macOS Gatekeeper note:** Because this is a free open-source build without a paid Apple Developer certificate, macOS may show an *"unidentified developer"* warning on first launch. To open it, run:
+## 📦 Download & Install
+
+Grab the latest prebuilt release for your platform from the [**Releases**](https://github.com/bradovik/waitlist/releases/latest) page:
+
+| Platform | Architecture | Download |
+| :--- | :--- | :--- |
+| 🍎 **macOS** | Apple Silicon (M1–M4) | `Waitlist-macos-arm64.dmg` / `.zip` |
+| 🍎 **macOS** | Intel | `Waitlist-macos-x64.dmg` / `.zip` |
+| 🪟 **Windows** | x64 | `Waitlist-windows-x64.zip` |
+| 🐧 **Linux** | x64 | `Waitlist-linux-x64.tar.gz` |
+
+> **🍎 macOS Gatekeeper note:** Because this is a free open-source release without a paid Apple Developer certificate, macOS may show an *"unidentified developer"* warning on first launch. To clear it after moving `Waitlist.app` to `/Applications`, run:
 > ```bash
 > xattr -cr /Applications/Waitlist.app
 > ```
 
 ---
 
-## Building from Source
+## 🛠️ Building from Source
 
-Make sure you have the [Rust toolchain](https://rustup.rs) installed.
+Make sure you have the [Rust toolchain](https://rustup.rs) installed:
 
 ```bash
 git clone https://github.com/bradovik/waitlist.git
@@ -47,29 +80,35 @@ cd waitlist
 cargo run --release
 ```
 
-### Creating a native macOS `.app` / `.dmg` bundle
+### 🍎 Packaging a native macOS `.app` / `.dmg`
 
 ```bash
 cargo install cargo-bundle
 cargo bundle --release
 ```
 
-The generated bundles will be in `target/release/bundle/osx/Waitlist.app` and `target/release/bundle/dmg/Waitlist.dmg`.
+Generated bundles are placed in `target/release/bundle/osx/Waitlist.app` and `target/release/bundle/dmg/Waitlist.dmg`.
 
-### Linux system dependencies
-
-On Ubuntu/Debian, install the standard GPUI build libraries:
+### 🐧 Linux Build Dependencies (Ubuntu/Debian)
 
 ```bash
-sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libfontconfig1-dev libssl-dev pkg-config
+sudo apt-get install -y \
+  libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libvulkan-dev libfontconfig1-dev libssl-dev pkg-config
 ```
 
 ---
 
-## Privacy & Open Source
+## 🔒 Privacy & Transparency
 
-- **100% local**: Waitlist never asks for your Steam password, cookies, or API keys.
+- **100% local & open source** — Waitlist never asks for your Steam login, password, cookies, or API keys.
 - Only queries public endpoints: Steam Store API, `IWishlistService/GetWishlist/v1` (public wishlists), CheapShark public API, and open exchange rates.
-- Created by **[Bradovik](https://github.com/bradovik)** · Licensed under the [MIT License](LICENSE).
+- All release binaries are compiled publicly via [GitHub Actions](.github/workflows/release.yml).
 
-*Waitlist is an independent open-source project and is not affiliated with Valve Corporation or Steam.*
+---
+
+## 📄 License & Credits
+
+Created by **[Bradovik](https://github.com/bradovik)** · Released under the [MIT License](LICENSE).
+
+<sub>Waitlist is an independent open-source project and is not affiliated with Valve Corporation or Steam.</sub>

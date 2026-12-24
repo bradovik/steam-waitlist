@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="128" height="128">
+  <defs>
+    <linearGradient id="wGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#c6e4ff"/>
+    </linearGradient>
+    <linearGradient id="dropGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#d4ff3b"/>
+      <stop offset="100%" stop-color="#7ab81e"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Transparent background Waitlist mark: stylized W + lime price-drop arrow -->
+  <path d="M 160 280 L 306 700 L 486 406 L 642 644"
+        fill="none" stroke="url(#wGrad)" stroke-width="104" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 594 568 L 786 760"
+        fill="none" stroke="url(#dropGrad)" stroke-width="104" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 642 764 L 796 764 L 796 610"
+        fill="none" stroke="url(#dropGrad)" stroke-width="92" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="486" cy="406" r="28" fill="#66c0f4"/>
+</svg>
