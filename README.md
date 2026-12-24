@@ -31,24 +31,24 @@ Seeing a `-40%` badge on Steam feels tempting — until you realize the game was
 
 While there are great websites that let you check historical lows **one game at a time**, **Waitlist** brings the best of both worlds together: it **syncs directly with your Steam Wishlist** and checks **every game's current price against its recorded all-time low in bulk**, giving you full control in a fast, native desktop app.
 
-- 🔍 **No more checking games one by one** — inspect your entire Steam wishlist at a glance.
-- 🏷️ **Instant deal verdict** — clearly distinguishes regular sales (Steam green) from games matching or beating their **★ Best Price** ever recorded.
-- 🎛️ **Total control** — add games outside your Steam wishlist, favorite your top picks, filter, sort, export backups, and get notified automatically when prices drop.
-- ⚡ **Truly native & lightweight** — GPU-accelerated desktop app built in **Rust + [GPUI](https://www.gpui.rs/)** (the UI framework behind Zed), with zero Electron overhead and zero login required.
+- **No more checking games one by one** — inspect your entire Steam wishlist at a glance.
+- **Instant deal verdict** — clearly distinguishes regular sales (Steam green) from games matching or beating their **Best Price** ever recorded.
+- **Total control** — add games outside your Steam wishlist, favorite your top picks, filter, sort, export backups, and get notified automatically when prices drop.
+- **Truly native & lightweight** — GPU-accelerated desktop app built in **Rust + [GPUI](https://www.gpui.rs/)** (the UI framework behind Zed), with zero Electron overhead and zero login required.
 
 ---
 
 ## ✨ Features
 
-- 🔄 **Automatic Steam Wishlist Sync (No API Key)** — Link your 17-digit `SteamID64` and Waitlist automatically syncs games added or removed on Steam on every refresh.
-- ➕ **Track Games Outside Your Wishlist** — Search directly on the Steam Store to add or remove individual games anytime. Off-wishlist games get a subtle badge and are automatically promoted if you later add them on Steam.
-- 🏆 **All-Time Low Detection (`★ BEST PRICE`)** — Compares live Steam discounts against recorded historical lows via CheapShark so you know immediately when a deal is truly worth buying.
-- ⏱️ **Fast Background Auto-Refresh** — Batches Steam `price_overview` requests (25 games per request) while preserving locally cached covers. Configurable interval (`5m`, `10m`, `30m`, `1h`, or `Off`).
-- 🔔 **Native Desktop Notifications** — Get alerted on **macOS, Windows, and Linux** whenever a game goes on sale or hits its all-time best price.
-- 🧭 **Menu Bar / System Tray & Background Mode** — Closing the window keeps Waitlist monitoring prices silently in the background. Reopen instantly from the macOS Dock, macOS Menu Bar, or Windows System Tray.
-- ⭐ **Favorites, Instant Search, Filters & Sorting** — Search your list in real time, filter by `Favorites`, `On Sale`, `Best Price`, `50%+ Off`, `Not on Wishlist`, or `Free`, and sort by order, name, price, or discount.
-- 🌍 **Multi-Region & Multi-Language** — Switch between 🇧🇷 **Brasil (BRL)**, 🇺🇸 **United States (USD)**, 🇪🇸 **España (EUR)**, 🇬🇧 **United Kingdom (GBP)**, and 🇯🇵 **日本 (JPY)** — both the UI language and Steam Store prices update automatically.
-- 💾 **Atomic Persistence & Portable Backups** — Saves progress safely to disk after every update and supports one-click JSON Import/Export.
+- **Automatic Steam Wishlist Sync (No API Key)** — Link your 17-digit `SteamID64` and Waitlist automatically syncs games added or removed on Steam on every refresh.
+- **Track Games Outside Your Wishlist** — Search directly on the Steam Store to add or remove individual games anytime. Off-wishlist games get a subtle badge and are automatically promoted if you later add them on Steam.
+- **All-Time Low Detection (`BEST PRICE`)** — Compares live Steam discounts against recorded historical lows via CheapShark so you know immediately when a deal is truly worth buying.
+- **Fast Background Auto-Refresh** — Batches Steam `price_overview` requests (25 games per request) while preserving locally cached covers. Configurable interval (`5m`, `10m`, `30m`, `1h`, or `Off`).
+- **Native Desktop Notifications** — Get alerted on **macOS, Windows, and Linux** whenever a game goes on sale or hits its all-time best price.
+- **Menu Bar / System Tray & Background Mode** — Closing the window keeps Waitlist monitoring prices silently in the background. Reopen instantly from the macOS Dock, macOS Menu Bar, or Windows System Tray.
+- **Favorites, Instant Search, Filters & Sorting** — Search your list in real time, filter by `Favorites`, `On Sale`, `Best Price`, `50%+ Off`, `Not on Wishlist`, or `Free`, and sort by order, name, price, or discount.
+- **Multi-Region & Multi-Language** — Switch between Brasil (BRL), United States (USD), España (EUR), United Kingdom (GBP), and 日本 (JPY) — both the UI language and Steam Store prices update automatically.
+- **Atomic Persistence & Portable Backups** — Saves progress safely to disk after every update and supports one-click JSON Import/Export.
 
 ---
 
@@ -58,12 +58,12 @@ Grab the latest prebuilt release for your platform from the [**Releases**](https
 
 | Platform | Architecture | Download |
 | :--- | :--- | :--- |
-| 🍎 **macOS** | Apple Silicon (M1–M4) | `Waitlist-macos-arm64.dmg` / `.zip` |
-| 🍎 **macOS** | Intel | `Waitlist-macos-x64.dmg` / `.zip` |
-| 🪟 **Windows** | x64 | `Waitlist-windows-x64.zip` |
-| 🐧 **Linux** | x64 | `Waitlist-linux-x64.tar.gz` |
+| **macOS** | Apple Silicon (M1–M4) | `Waitlist-macos-arm64.dmg` / `.zip` |
+| **macOS** | Intel | `Waitlist-macos-x64.dmg` / `.zip` |
+| **Windows** | x64 | `Waitlist-windows-x64.zip` |
+| **Linux** | x64 | `Waitlist-linux-x64.tar.gz` |
 
-> **🍎 macOS Gatekeeper note:** Because this is a free open-source release without a paid Apple Developer certificate, macOS may show an *"unidentified developer"* warning on first launch. To clear it after moving `Waitlist.app` to `/Applications`, run:
+> **macOS Gatekeeper note:** Because this is a free open-source release without a paid Apple Developer certificate, macOS may show an *"unidentified developer"* warning on first launch. To clear it after moving `Waitlist.app` to `/Applications`, run:
 > ```bash
 > xattr -cr /Applications/Waitlist.app
 > ```
