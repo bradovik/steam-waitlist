@@ -36,7 +36,7 @@ Seeing a `-40%` badge on Steam feels tempting — until you realize the game was
 While there are great websites that let you check historical lows **one game at a time**, **Waitlist** brings the best of both worlds together: it **syncs directly with your Steam Wishlist** and checks **every game's current price against its recorded all-time low in bulk**, giving you full control in a fast, native desktop app.
 
 - **No more checking games one by one** — inspect your entire Steam wishlist at a glance.
-- **Instant deal verdict** — clearly distinguishes regular sales (Steam green) from games matching or beating their **Best Price** ever recorded.
+- **Instant deal verdict** — clearly distinguishes regular sales (Steam green), games matching their **Best Price** (Steam blue), and brand-new **New Record** all-time lows (gold).
 - **Total control** — add games outside your Steam wishlist, favorite your top picks, filter, sort, export backups, and get notified automatically when prices drop.
 - **Truly native & lightweight** — GPU-accelerated desktop app built in **Rust + [GPUI](https://www.gpui.rs/)** (the UI framework behind Zed), with zero Electron overhead and zero login required.
 

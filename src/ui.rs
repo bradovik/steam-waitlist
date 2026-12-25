@@ -52,6 +52,7 @@ enum FilterMode {
     All,
     Favorites,
     OnSaleOnly,
+    NewRecord,
     HistoricalLow,
     DeepDiscount50,
     ManualOnly,
@@ -75,6 +76,11 @@ impl FilterMode {
             (FilterMode::OnSaleOnly, AppLanguage::EsEs) => "En oferta",
             (FilterMode::OnSaleOnly, AppLanguage::JaJp) => "セール中",
             (FilterMode::OnSaleOnly, _) => "On Sale",
+
+            (FilterMode::NewRecord, AppLanguage::PtBr) => "Novo recorde",
+            (FilterMode::NewRecord, AppLanguage::EsEs) => "Nuevo récord",
+            (FilterMode::NewRecord, AppLanguage::JaJp) => "最安値更新",
+            (FilterMode::NewRecord, _) => "New Record",
 
             (FilterMode::HistoricalLow, AppLanguage::PtBr) => "Melhor preço",
             (FilterMode::HistoricalLow, AppLanguage::EsEs) => "Mejor precio",
@@ -2762,6 +2768,7 @@ impl WishlistApp {
         let total = self.state.games.len();
         let favs = self.state.favorite_count();
         let on_sale = self.state.on_sale_count();
+        let new_rec = self.state.new_record_count();
         let hist_low = self.state.historical_low_count();
         let discount50 = self.state.deep_discount_count();
         let manual = self.state.manual_count();
@@ -2769,10 +2776,11 @@ impl WishlistApp {
         let is_open = self.open_menu == OpenMenu::Filter;
         let active_filter = self.filter;
 
-        let options: [(FilterMode, usize, Option<u32>); 7] = [
+        let options: [(FilterMode, usize, Option<u32>); 8] = [
             (FilterMode::All, total, None),
             (FilterMode::Favorites, favs, Some(STEAM_STAR_GOLD)),
             (FilterMode::OnSaleOnly, on_sale, Some(STEAM_SALE_LIME)),
+            (FilterMode::NewRecord, new_rec, Some(STEAM_STAR_GOLD)),
             (FilterMode::HistoricalLow, hist_low, Some(STEAM_BLUE)),
             (FilterMode::DeepDiscount50, discount50, Some(STEAM_SALE_LIME)),
             (FilterMode::ManualOnly, manual, Some(STEAM_TEXT_SEC)),
@@ -2817,7 +2825,9 @@ impl WishlistApp {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(match active_filter {
-                                FilterMode::Favorites => rgb(STEAM_STAR_GOLD),
+                                FilterMode::Favorites | FilterMode::NewRecord => {
+                                    rgb(STEAM_STAR_GOLD)
+                                }
                                 FilterMode::HistoricalLow => rgb(STEAM_BLUE),
                                 FilterMode::OnSaleOnly | FilterMode::DeepDiscount50 => {
                                     rgb(STEAM_SALE_LIME)
@@ -3218,6 +3228,7 @@ impl WishlistApp {
         let lang = self.lang();
         let total = self.state.games.len();
         let on_sale = self.state.on_sale_count();
+        let new_rec = self.state.new_record_count();
         let hist_low = self.state.historical_low_count();
         let last_updated = self.state.formatted_last_updated();
         let has_steam = !self.state.steam_id.is_empty();
@@ -3243,6 +3254,14 @@ impl WishlistApp {
                     AppLanguage::EsEs => format!("{} mejor precio", hist_low),
                     AppLanguage::JaJp => format!("最安値 {}", hist_low),
                     _ => format!("{} best price", hist_low),
+                });
+            }
+            if new_rec > 0 {
+                parts.push(match lang {
+                    AppLanguage::PtBr => format!("{} novo recorde", new_rec),
+                    AppLanguage::EsEs => format!("{} nuevo récord", new_rec),
+                    AppLanguage::JaJp => format!("最安値更新 {}", new_rec),
+                    _ => format!("{} new record", new_rec),
                 });
             }
             parts.join("  ·  ")
@@ -6298,22 +6317,30 @@ impl WishlistApp {
         let appid = game.appid;
         let on_sale = game.price.is_on_sale();
         let usd_rate = self.state.usd_to_brl;
+        let is_new_record = game.price.is_new_historical_record(usd_rate);
         let is_best_ever = game.price.is_at_historical_low(usd_rate);
         let is_fav = game.is_favorite;
         let is_off_wishlist =
             !self.state.steam_id.is_empty() && game.source == GameSource::Manual;
 
-        let card_bg = if is_best_ever {
-            rgb(0x13293d)
+        let card_bg_hex: u32 = if is_new_record {
+            0x212420
+        } else if is_best_ever {
+            0x13293d
         } else {
-            rgb(STEAM_CARD_BG)
+            STEAM_CARD_BG
         };
-        let card_hover_bg = if is_best_ever {
+        let card_bg = rgb(card_bg_hex);
+        let card_hover_bg = if is_new_record {
+            rgb(0x2a2d24)
+        } else if is_best_ever {
             rgb(0x18344d)
         } else {
             rgb(STEAM_CARD_HOVER)
         };
-        let border_color = if is_best_ever {
+        let border_color = if is_new_record {
+            rgb(STEAM_STAR_GOLD)
+        } else if is_best_ever {
             rgb(0x38b0ff)
         } else if on_sale {
             rgb(STEAM_SALE_BADGE_BG)
@@ -6375,11 +6402,26 @@ impl WishlistApp {
             .display_historical_low(lang, usd_rate)
             .map(|s| s.to_uppercase());
 
-        let (record_lbl, best_ribbon_lbl, off_wishlist_lbl) = match lang {
-            AppLanguage::PtBr => ("RECORDE", "★ MELHOR PREÇO", "FORA DA WISHLIST"),
-            AppLanguage::EsEs => ("RÉCORD", "★ MEJOR PRECIO", "FUERA DE WISHLIST"),
-            AppLanguage::JaJp => ("最安値記録", "★ 最安値", "リスト外"),
-            _ => ("ALL-TIME LOW", "★ BEST PRICE", "NOT ON WISHLIST"),
+        let (record_lbl, new_record_ribbon_lbl, best_ribbon_lbl, off_wishlist_lbl) = match lang {
+            AppLanguage::PtBr => (
+                "RECORDE",
+                "★ NOVO RECORDE",
+                "★ MELHOR PREÇO",
+                "FORA DA WISHLIST",
+            ),
+            AppLanguage::EsEs => (
+                "RÉCORD",
+                "★ NUEVO RÉCORD",
+                "★ MEJOR PRECIO",
+                "FUERA DE WISHLIST",
+            ),
+            AppLanguage::JaJp => ("最安値記録", "★ 最安値更新", "★ 最安値", "リスト外"),
+            _ => (
+                "ALL-TIME LOW",
+                "★ NEW RECORD",
+                "★ BEST PRICE",
+                "NOT ON WISHLIST",
+            ),
         };
 
         let steam_price_widget = if on_sale {
@@ -6457,7 +6499,9 @@ impl WishlistApp {
             .when(is_best_ever, |el| el.border_l(px(3.0)))
             .border_color(border_color)
             .hover(move |s| {
-                s.bg(card_hover_bg).border_color(if is_best_ever {
+                s.bg(card_hover_bg).border_color(if is_new_record {
+                    rgb(0xffdd57)
+                } else if is_best_ever {
                     rgb(STEAM_BLUE)
                 } else if on_sale {
                     rgb(STEAM_SALE_LIME)
@@ -6502,7 +6546,7 @@ impl WishlistApp {
                                             px(20.0),
                                             FontWeight::BOLD,
                                             STEAM_TEXT,
-                                            if is_best_ever { 0x13293d } else { STEAM_CARD_BG },
+                                            card_bg_hex,
                                         )),
                                     )
                                     .child(
@@ -6627,12 +6671,14 @@ impl WishlistApp {
                                             px(12.0),
                                             px(16.0),
                                             FontWeight::MEDIUM,
-                                            if is_best_ever {
+                                            if is_new_record {
+                                                STEAM_STAR_GOLD
+                                            } else if is_best_ever {
                                                 STEAM_BLUE
                                             } else {
                                                 STEAM_TEXT_SEC
                                             },
-                                            if is_best_ever { 0x13293d } else { STEAM_CARD_BG },
+                                            card_bg_hex,
                                         ))
                                         .into_any_element()
                                 } else if self.is_syncing
@@ -6685,11 +6731,23 @@ impl WishlistApp {
                                     .px(px(8.0))
                                     .py(px(2.0))
                                     .rounded_br_md()
-                                    .bg(rgb(STEAM_BLUE_BTN))
+                                    .bg(if is_new_record {
+                                        rgb(STEAM_STAR_GOLD)
+                                    } else {
+                                        rgb(STEAM_BLUE_BTN)
+                                    })
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(STEAM_TEXT))
-                                    .child(best_ribbon_lbl),
+                                    .text_color(if is_new_record {
+                                        rgb(0x141a21)
+                                    } else {
+                                        rgb(STEAM_TEXT)
+                                    })
+                                    .child(if is_new_record {
+                                        new_record_ribbon_lbl
+                                    } else {
+                                        best_ribbon_lbl
+                                    }),
                             )
                         })
                         .when(is_off_wishlist, |row| {
@@ -6738,6 +6796,7 @@ impl Render for WishlistApp {
                 FilterMode::All => true,
                 FilterMode::Favorites => g.is_favorite,
                 FilterMode::OnSaleOnly => g.price.is_on_sale(),
+                FilterMode::NewRecord => g.price.is_new_historical_record(usd_rate),
                 FilterMode::HistoricalLow => g.price.is_at_historical_low(usd_rate),
                 FilterMode::DeepDiscount50 => g.price.discount_percent >= 50,
                 FilterMode::ManualOnly => g.source == GameSource::Manual,
@@ -6809,9 +6868,17 @@ impl Render for WishlistApp {
             }
             SortMode::BestEverFirst => {
                 filtered_games.sort_by(|a, b| {
-                    let ba = a.price.is_at_historical_low(usd_rate);
-                    let bb = b.price.is_at_historical_low(usd_rate);
-                    bb.cmp(&ba)
+                    let rank = |g: &WishlistGame| -> u8 {
+                        if g.price.is_new_historical_record(usd_rate) {
+                            2
+                        } else if g.price.is_at_historical_low(usd_rate) {
+                            1
+                        } else {
+                            0
+                        }
+                    };
+                    rank(b)
+                        .cmp(&rank(a))
                         .then_with(|| b.price.discount_percent.cmp(&a.price.discount_percent))
                         .then_with(|| a.appid.cmp(&b.appid))
                 });

@@ -231,6 +231,33 @@ impl PriceInfo {
         false
     }
 
+    /// Returns true when the current sale is a **BRAND-NEW historical record**:
+    /// - Current Steam discount strictly beats CheapShark's recorded max discount, OR
+    /// - It matches the max discount AND CheapShark's record date was updated within the last 14 days
+    ///   (meaning this ongoing sale itself set the new all-time low).
+    pub fn is_new_historical_record(&self, _usd_to_local: Option<f64>) -> bool {
+        if self.is_free || !self.is_on_sale() {
+            return false;
+        }
+        let Some(max_disc) = self.historical_max_discount else {
+            return false;
+        };
+        if max_disc == 0 {
+            return false;
+        }
+        if self.discount_percent > max_disc {
+            return true;
+        }
+        if self.discount_percent == max_disc {
+            if let Some(ts) = self.historical_low_date {
+                let now = Utc::now().timestamp();
+                let age_secs = now.saturating_sub(ts);
+                return ts <= now + 86_400 && age_secs <= 14 * 86_400;
+            }
+        }
+        false
+    }
+
     pub fn display_base_price(&self, lang: AppLanguage) -> String {
         if self.is_free {
             return match lang {
@@ -432,6 +459,14 @@ impl AppState {
         self.games
             .iter()
             .filter(|g| g.price.is_at_historical_low(rate))
+            .count()
+    }
+
+    pub fn new_record_count(&self) -> usize {
+        let rate = self.usd_to_brl;
+        self.games
+            .iter()
+            .filter(|g| g.price.is_new_historical_record(rate))
             .count()
     }
 
