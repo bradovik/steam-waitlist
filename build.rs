@@ -8,6 +8,7 @@ fn main() {
                 .flag("-fobjc-arc")
                 .compile("waitlist_macos_native");
             println!("cargo:rustc-link-lib=framework=Foundation");
+            println!("cargo:rustc-link-lib=framework=AppKit");
             println!("cargo:rustc-link-lib=framework=UserNotifications");
             println!("cargo:rustc-link-lib=framework=ServiceManagement");
         }

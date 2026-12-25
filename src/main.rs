@@ -30,6 +30,8 @@ impl AssetSource for EmbeddedAssets {
             "icons/import.svg" => Some(include_bytes!("../assets/icons/import.svg")),
             "icons/export.svg" => Some(include_bytes!("../assets/icons/export.svg")),
             "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg")),
+            "icons/flame.svg" => Some(include_bytes!("../assets/icons/flame.svg")),
+            "icons/dollar.svg" => Some(include_bytes!("../assets/icons/dollar.svg")),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -49,6 +51,8 @@ struct WaitlistGlobal {
 impl Global for WaitlistGlobal {}
 
 fn open_or_focus_window(cx: &mut App) {
+    system::set_dock_icon_visible(true);
+
     if let Some(existing) = cx.windows().into_iter().next() {
         let _ = existing.update(cx, |_, window, _| {
             window.activate_window();
@@ -69,7 +73,20 @@ fn open_or_focus_window(cx: &mut App) {
             }),
             ..Default::default()
         },
-        move |_window, _cx| entity.clone(),
+        move |window, cx| {
+            window.on_window_should_close(cx, |_window, cx| {
+                let hide_dock = cx
+                    .global::<WaitlistGlobal>()
+                    .entity
+                    .read(cx)
+                    .hide_dock_icon_on_close();
+                if hide_dock {
+                    system::set_dock_icon_visible(false);
+                }
+                true
+            });
+            entity.clone()
+        },
     );
 
     cx.activate(true);

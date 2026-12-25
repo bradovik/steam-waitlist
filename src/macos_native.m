@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <ServiceManagement/ServiceManagement.h>
 
@@ -159,4 +160,18 @@ int waitlist_macos_set_launch_at_login(int enabled) {
         }
         return 0;
     }
+}
+
+/// Shows or hides the macOS Dock icon using Apple's official `NSApplicationActivationPolicy`:
+/// - `visible != 0` -> `NSApplicationActivationPolicyRegular` (visible in Dock & App Switcher)
+/// - `visible == 0` -> `NSApplicationActivationPolicyAccessory` (hidden from Dock, stays active in Menu Bar)
+void waitlist_macos_set_dock_icon_visible(int visible) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSApplication *app = [NSApplication sharedApplication];
+        if (visible != 0) {
+            [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        } else {
+            [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        }
+    });
 }

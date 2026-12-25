@@ -407,6 +407,10 @@ pub struct AppState {
     pub open_links_in: OpenLinksIn,
     #[serde(default)]
     pub launch_at_login: bool,
+    #[serde(default)]
+    pub hide_dock_icon_on_close: bool,
+    #[serde(default)]
+    pub has_seen_welcome: bool,
     pub games: Vec<WishlistGame>,
 }
 
@@ -423,6 +427,8 @@ impl Default for AppState {
             notification_mode: NotificationMode::default(),
             open_links_in: OpenLinksIn::default(),
             launch_at_login: false,
+            hide_dock_icon_on_close: false,
+            has_seen_welcome: false,
             games: Vec::new(),
         }
     }
@@ -474,6 +480,13 @@ impl AppState {
         self.games
             .iter()
             .filter(|g| g.price.discount_percent >= 50)
+            .count()
+    }
+
+    pub fn excellent_discount_count(&self) -> usize {
+        self.games
+            .iter()
+            .filter(|g| g.price.discount_percent >= 75)
             .count()
     }
 

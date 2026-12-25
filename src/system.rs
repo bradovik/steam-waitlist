@@ -9,6 +9,21 @@ extern "C" {
         body_utf8: *const std::os::raw::c_char,
     ) -> std::os::raw::c_int;
     fn waitlist_macos_set_launch_at_login(enabled: std::os::raw::c_int) -> std::os::raw::c_int;
+    fn waitlist_macos_set_dock_icon_visible(visible: std::os::raw::c_int);
+}
+
+/// Shows or hides the macOS Dock icon (Accessory vs Regular activation policy).
+/// No-op on Windows/Linux (Windows automatically removes closed windows from the Taskbar
+/// while keeping the System Tray icon alive).
+pub fn set_dock_icon_visible(visible: bool) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        waitlist_macos_set_dock_icon_visible(if visible { 1 } else { 0 });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = visible;
+    }
 }
 
 /// Proactively requests OS notification permission when the user enables notifications.

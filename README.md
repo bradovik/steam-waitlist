@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI-66c0f4?style=flat-square&logo=rust" alt="Rust + GPUI" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-4c6b22?style=flat-square" alt="Platforms" />
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-beee11?style=flat-square" alt="MIT License" />
+    <img src="https://img.shields.io/badge/License-MIT-beee11?style=flat-square&color=beee11" alt="MIT License" />
   </a>
 </p>
 
@@ -36,29 +36,28 @@ Seeing a `-40%` badge on Steam feels tempting — until you realize the game was
 While there are great websites that let you check historical lows **one game at a time**, **Waitlist** brings the best of both worlds together: it **syncs directly with your Steam Wishlist** and checks **every game's current price against its recorded all-time low in bulk**, giving you full control in a fast, native desktop app.
 
 - **No more checking games one by one** — inspect your entire Steam wishlist at a glance.
-- **Instant deal verdict** — clearly distinguishes regular sales (Steam green), games matching their **Best Price** (Steam blue), and brand-new **New Record** all-time lows (gold).
-- **Total control** — add games outside your Steam wishlist, favorite your top picks, filter, sort, export backups, and get notified automatically when prices drop.
-- **Truly native & lightweight** — GPU-accelerated desktop app built in **Rust + [GPUI](https://www.gpui.rs/)** (the UI framework behind Zed), with zero Electron overhead and zero login required.
+- **Instant deal verdict** — clearly distinguishes regular sales (`Good` 50%+ and `Excellent` 75%+ in Steam green), games matching their **Best Price** (Steam blue), and brand-new **New Record** all-time lows (gold).
+- **Total control** — add games outside your Steam wishlist, favorite your top picks, filter, sort, export backups, open games directly in the Steam client, and get notified automatically when prices drop.
+- **Truly native & lightweight** — GPU-accelerated desktop app built in **Rust + [GPUI](https://www.gpui.rs/)** (the UI framework behind Zed), with zero Electron overhead and zero API keys required.
 
 ---
 
 ## ✨ Features
 
-- **Automatic Steam Wishlist Sync (No API Key)** — Link your 17-digit `SteamID64` and Waitlist automatically syncs games added or removed on Steam on every refresh.
-- **Track Games Outside Your Wishlist** — Search directly on the Steam Store to add or remove individual games anytime. Off-wishlist games get a subtle badge and are automatically promoted if you later add them on Steam.
-- **All-Time Low Detection (`BEST PRICE`)** — Compares live Steam discounts against recorded historical lows via CheapShark so you know immediately when a deal is truly worth buying.
-- **Fast Background Auto-Refresh** — Batches Steam `price_overview` requests (25 games per request) while preserving locally cached covers. Configurable interval (`5m`, `10m`, `30m`, `1h`, or `Off`).
-- **Native Desktop Notifications** — Get alerted on **macOS, Windows, and Linux** whenever a game goes on sale or hits its all-time best price.
-- **Menu Bar / System Tray & Background Mode** — Closing the window keeps Waitlist monitoring prices silently in the background. Reopen instantly from the macOS Dock, macOS Menu Bar, or Windows System Tray.
-- **Favorites, Instant Search, Filters & Sorting** — Search your list in real time, filter by `Favorites`, `On Sale`, `Best Price`, `50%+ Off`, `Not on Wishlist`, or `Free`, and sort by order, name, price, or discount.
+- **Sign in with Steam (OpenID 2.0) or SteamID64** — Connect with one click through Steam's official login page (or paste your 17-digit `SteamID64`) to automatically sync games added or removed on Steam, with profile avatar and username display.
+- **Track Games Outside Your Wishlist** — Search directly on the Steam Store (`+ Add Game`) to add or remove individual games anytime. Off-wishlist games get a subtle badge and automatically merge into your synced list if you later add them on Steam.
+- **New Record vs. Best Price Detection** — Compares live Steam discounts against recorded historical lows via CheapShark in batched requests with automatic circuit-breaker protection, highlighting brand-new records in gold and matched all-time lows in Steam blue.
+- **Fast 2-Phase Auto-Refresh** — Loads Steam prices and cached covers first, then fills historical lows in the background without blocking the UI. Configurable interval (`5m`, `10m`, `30m`, `1h`, or `Off`).
+- **Native OS Integration** — Official macOS `UNUserNotificationCenter` notifications, `SMAppService` Launch at Login, optional **Hide Dock Icon when closed**, macOS Menu Bar & Windows System Tray background mode, and direct Steam client links (`steam://store/<appid>`).
+- **Favorites, Instant Search, Filters & Sorting** — Search your list in real time, filter by `Favorites`, `On Sale`, `New Record`, `Best Price`, `Good` (50%+), `Excellent` (75%+), `Not on Wishlist`, or `Free`, and sort by order, name, price, discount, or best deals first.
 - **Multi-Region & Multi-Language** — Switch between Brasil (BRL), United States (USD), España (EUR), United Kingdom (GBP), and 日本 (JPY) — both the UI language and Steam Store prices update automatically.
-- **Atomic Persistence & Portable Backups** — Saves progress safely to disk after every update and supports one-click JSON Import/Export.
+- **First-Run Quick Guide & Portable Backups** — Interactive onboarding guide on first launch (reopenable anytime via `?`), atomic local persistence, and one-click JSON Import/Export.
 
 ---
 
 ## 📦 Download & Install
 
-Grab the latest prebuilt release for your platform from the [**Releases**](https://github.com/bradovik/steam-waitlist/releases/latest) page:
+Grab the latest prebuilt release for your platform from the [**Releases**](https://github.com/bradovik/steam-waitlist/releases/latest) page (see full release history in [CHANGELOG.md](CHANGELOG.md)):
 
 | Platform | Architecture | Download |
 | :--- | :--- | :--- |
@@ -105,8 +104,8 @@ sudo apt-get install -y \
 
 ## 🔒 Privacy & Transparency
 
-- **100% local & open source** — Waitlist never asks for your Steam login, password, cookies, or API keys.
-- Only queries public endpoints: Steam Store API, `IWishlistService/GetWishlist/v1` (public wishlists), CheapShark public API, and open exchange rates.
+- **100% local & open source** — Waitlist never sees your Steam password, cookies, or private credentials, and requires zero API keys.
+- Only queries public endpoints: Steam OpenID 2.0 (identity verification only), Steam Store API, `IWishlistService/GetWishlist/v1` (public wishlists), CheapShark public API, and open exchange rates.
 - All release binaries are compiled publicly via [GitHub Actions](.github/workflows/release.yml).
 
 ---
