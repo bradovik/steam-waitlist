@@ -1,6 +1,6 @@
 use crate::api::{self, SteamSearchResult};
 use crate::models::{
-    AppLanguage, AppState, GameSource, LoadStatus, NotificationMode, WishlistGame,
+    AppLanguage, AppState, GameSource, LoadStatus, NotificationMode, OpenLinksIn, WishlistGame,
 };
 use crate::storage::Storage;
 use crate::system;
@@ -555,6 +555,12 @@ impl WishlistApp {
         if mode != NotificationMode::Off {
             system::request_notification_permission();
         }
+        self.persist_state();
+        cx.notify();
+    }
+
+    fn set_open_links_in(&mut self, mode: OpenLinksIn, cx: &mut Context<Self>) {
+        self.state.open_links_in = mode;
         self.persist_state();
         cx.notify();
     }
@@ -1544,6 +1550,7 @@ impl WishlistApp {
         let keep_interval = self.state.auto_refresh_minutes;
         let keep_lang = self.state.language;
         let keep_notif = self.state.notification_mode;
+        let keep_open_in = self.state.open_links_in;
         let keep_login = self.state.launch_at_login;
 
         self.sync_task = None;
@@ -1554,6 +1561,7 @@ impl WishlistApp {
             auto_refresh_minutes: keep_interval,
             language: keep_lang,
             notification_mode: keep_notif,
+            open_links_in: keep_open_in,
             launch_at_login: keep_login,
             ..Default::default()
         };
@@ -4017,7 +4025,19 @@ impl WishlistApp {
         let lang = self.lang();
         let notif = self.state.notification_mode;
         let notif_enabled = notif != NotificationMode::Off;
+        let open_in = self.state.open_links_in;
         let autostart = self.state.launch_at_login;
+
+        let (open_in_lbl, opt_steam_client, opt_browser) = match lang {
+            AppLanguage::PtBr => ("ABRIR PÁGINA DOS JOGOS EM:", "Cliente Steam", "Navegador"),
+            AppLanguage::EsEs => ("ABRIR PÁGINA DE JUEGOS EN:", "Cliente Steam", "Navegador"),
+            AppLanguage::JaJp => ("ゲームページの開き方:", "Steamクライアント", "ブラウザ"),
+            _ => ("OPEN GAME PAGES IN:", "Steam Client", "Web Browser"),
+        };
+        let open_in_options = [
+            (OpenLinksIn::SteamClient, opt_steam_client),
+            (OpenLinksIn::Browser, opt_browser),
+        ];
 
         let (
             title,
@@ -4482,6 +4502,130 @@ impl WishlistApp {
                                                                 .h(px(16.0))
                                                                 .rounded_full()
                                                                 .bg(rgb(STEAM_TEXT)),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .pt(px(4.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(STEAM_TEXT_MUTED))
+                                                        .child(open_in_lbl),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .grid()
+                                                        .grid_cols(2)
+                                                        .gap(px(8.0))
+                                                        .children(
+                                                            open_in_options
+                                                                .into_iter()
+                                                                .enumerate()
+                                                                .map(|(idx, (mode, label))| {
+                                                                    let active = open_in == mode;
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "open-in-opt-{}",
+                                                                                idx
+                                                                            ),
+                                                                        ))
+                                                                        .h(px(36.0))
+                                                                        .px(px(12.0))
+                                                                        .rounded_sm()
+                                                                        .bg(if active {
+                                                                            rgb(0x243b52)
+                                                                        } else {
+                                                                            rgb(STEAM_SUBHEADER)
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(if active {
+                                                                            rgb(STEAM_BLUE)
+                                                                        } else {
+                                                                            rgb(0x233547)
+                                                                        })
+                                                                        .hover(|s| {
+                                                                            s.border_color(rgb(
+                                                                                STEAM_BLUE,
+                                                                            ))
+                                                                        })
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .gap(px(8.0))
+                                                                        .on_click(cx.listener(
+                                                                            move |this,
+                                                                                  _ev,
+                                                                                  _w,
+                                                                                  cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.set_open_links_in(
+                                                                                    mode, cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(14.0))
+                                                                                .h(px(14.0))
+                                                                                .flex_shrink_0()
+                                                                                .rounded_full()
+                                                                                .border_1()
+                                                                                .border_color(
+                                                                                    if active {
+                                                                                        rgb(STEAM_BLUE)
+                                                                                    } else {
+                                                                                        rgb(0x4b637a)
+                                                                                    },
+                                                                                )
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .when(
+                                                                                    active,
+                                                                                    |dot| {
+                                                                                        dot.child(
+                                                                                            div()
+                                                                                                .w(px(7.0))
+                                                                                                .h(px(7.0))
+                                                                                                .rounded_full()
+                                                                                                .bg(rgb(STEAM_BLUE)),
+                                                                                        )
+                                                                                    },
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .text_xs()
+                                                                                .font_weight(
+                                                                                    if active {
+                                                                                        FontWeight::SEMIBOLD
+                                                                                    } else {
+                                                                                        FontWeight::NORMAL
+                                                                                    },
+                                                                                )
+                                                                                .text_color(
+                                                                                    if active {
+                                                                                        rgb(STEAM_TEXT)
+                                                                                    } else {
+                                                                                        rgb(STEAM_TEXT_SEC)
+                                                                                    },
+                                                                                )
+                                                                                .overflow_hidden()
+                                                                                .text_ellipsis()
+                                                                                .whitespace_nowrap()
+                                                                                .child(label),
+                                                                        )
+                                                                }),
                                                         ),
                                                 ),
                                         ),
@@ -6322,8 +6466,11 @@ impl WishlistApp {
                 })
             })
             .cursor_pointer()
-            .on_click(cx.listener(move |_this, _ev, _w, cx| {
-                let url = format!("https://store.steampowered.com/app/{}/", appid);
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                let url = match this.state.open_links_in {
+                    OpenLinksIn::SteamClient => format!("steam://store/{}", appid),
+                    OpenLinksIn::Browser => format!("https://store.steampowered.com/app/{}/", appid),
+                };
                 cx.open_url(&url);
             }))
             .child(cover_el)

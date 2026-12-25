@@ -126,6 +126,18 @@ impl Default for NotificationMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpenLinksIn {
+    SteamClient,
+    Browser,
+}
+
+impl Default for OpenLinksIn {
+    fn default() -> Self {
+        Self::SteamClient
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GameSource {
     SteamWishlist,
     Manual,
@@ -365,6 +377,8 @@ pub struct AppState {
     #[serde(default)]
     pub notification_mode: NotificationMode,
     #[serde(default)]
+    pub open_links_in: OpenLinksIn,
+    #[serde(default)]
     pub launch_at_login: bool,
     pub games: Vec<WishlistGame>,
 }
@@ -380,6 +394,7 @@ impl Default for AppState {
             language: AppLanguage::default(),
             auto_refresh_minutes: default_auto_refresh_minutes(),
             notification_mode: NotificationMode::default(),
+            open_links_in: OpenLinksIn::default(),
             launch_at_login: false,
             games: Vec::new(),
         }
