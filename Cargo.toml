@@ -1,6 +1,6 @@
 [package]
 name = "waitlist"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
 authors = ["Bradovik"]
 license-file = "LICENSE"
@@ -31,6 +31,6 @@ libc = ">=0.2.150, <0.2.190"
 name = "Waitlist"
 identifier = "com.waitlist.app"
 icon = ["assets/icon.png"]
-version = "0.1.4"
+version = "0.2.0"
 short_description = "Fast, native Steam wishlist & price drop tracker"
 category = "public.app-category.utilities"

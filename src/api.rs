@@ -1,4 +1,4 @@
-use crate::models::{AppLanguage, PriceInfo};
+use crate::models::{AppLanguage, PriceInfo, StoreCurrency};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -84,7 +84,11 @@ struct StoreSearchPrice {
 
 /// Searches games directly on Steam Store (`store.steampowered.com/api/storesearch`)
 /// without needing any API key, using the active store country & language.
-pub fn search_steam_games(query: &str, lang: AppLanguage) -> Result<Vec<SteamSearchResult>> {
+pub fn search_steam_games(
+    query: &str,
+    lang: AppLanguage,
+    currency: StoreCurrency,
+) -> Result<Vec<SteamSearchResult>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -95,7 +99,7 @@ pub fn search_steam_games(query: &str, lang: AppLanguage) -> Result<Vec<SteamSea
         "https://store.steampowered.com/api/storesearch/?term={}&l={}&cc={}",
         encoded,
         lang.steam_lang(),
-        lang.steam_cc()
+        currency.steam_cc()
     );
 
     let agent = http_agent();
@@ -115,13 +119,13 @@ pub fn search_steam_games(query: &str, lang: AppLanguage) -> Result<Vec<SteamSea
                 if p.final_price == 0 {
                     match lang {
                         AppLanguage::PtBr => "Gratuito",
-                        AppLanguage::EnUs | AppLanguage::EnGb => "Free",
+                        AppLanguage::EnUs => "Free",
                         AppLanguage::EsEs => "Gratis",
                         AppLanguage::JaJp => "無料",
                     }
                     .to_string()
                 } else {
-                    lang.format_cents(p.final_price)
+                    currency.format_cents(p.final_price)
                 }
             });
             SteamSearchResult {
@@ -249,11 +253,15 @@ struct SteamPriceOverview {
 }
 
 /// Fetches game name, cover image URL, and Steam store pricing for the selected country/language.
-pub fn fetch_steam_app_details(appid: u64, lang: AppLanguage) -> Result<SteamAppDetails> {
+pub fn fetch_steam_app_details(
+    appid: u64,
+    lang: AppLanguage,
+    currency: StoreCurrency,
+) -> Result<SteamAppDetails> {
     let url = format!(
         "https://store.steampowered.com/api/appdetails?appids={}&cc={}&l={}",
         appid,
-        lang.steam_cc(),
+        currency.steam_cc(),
         lang.steam_lang()
     );
 
@@ -292,12 +300,12 @@ pub fn fetch_steam_app_details(appid: u64, lang: AppLanguage) -> Result<SteamApp
         price.current_cents = Some(po.final_price);
         price.discount_percent = po.discount_percent;
         price.base_formatted = if po.initial_formatted.is_empty() {
-            Some(lang.format_cents(po.initial))
+            Some(currency.format_cents(po.initial))
         } else {
             Some(po.initial_formatted.clone())
         };
         price.current_formatted = if po.final_formatted.is_empty() {
-            Some(lang.format_cents(po.final_price))
+            Some(currency.format_cents(po.final_price))
         } else {
             Some(po.final_formatted.clone())
         };
@@ -319,7 +327,10 @@ struct PriceOnlyEnvelope {
 
 /// Fast batch price refresh for multiple AppIDs in a single HTTP request using
 /// `filters=price_overview` for the selected country/currency.
-pub fn fetch_batch_prices(appids: &[u64], lang: AppLanguage) -> Result<HashMap<u64, PriceInfo>> {
+pub fn fetch_batch_prices(
+    appids: &[u64],
+    currency: StoreCurrency,
+) -> Result<HashMap<u64, PriceInfo>> {
     if appids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -332,7 +343,7 @@ pub fn fetch_batch_prices(appids: &[u64], lang: AppLanguage) -> Result<HashMap<u
     let url = format!(
         "https://store.steampowered.com/api/appdetails?appids={}&cc={}&filters=price_overview",
         joined,
-        lang.steam_cc()
+        currency.steam_cc()
     );
 
     let agent = http_agent();
@@ -362,12 +373,12 @@ pub fn fetch_batch_prices(appids: &[u64], lang: AppLanguage) -> Result<HashMap<u
                 price.current_cents = Some(po.final_price);
                 price.discount_percent = po.discount_percent;
                 price.base_formatted = if po.initial_formatted.is_empty() {
-                    Some(lang.format_cents(po.initial))
+                    Some(currency.format_cents(po.initial))
                 } else {
                     Some(po.initial_formatted)
                 };
                 price.current_formatted = if po.final_formatted.is_empty() {
-                    Some(lang.format_cents(po.final_price))
+                    Some(currency.format_cents(po.final_price))
                 } else {
                     Some(po.final_formatted)
                 };
@@ -403,6 +414,9 @@ pub struct HistoricalLowInfo {
     pub price_usd: Option<f64>,
     pub max_discount_percent: Option<u32>,
     pub date: Option<i64>,
+    pub best_external_store: Option<String>,
+    pub best_external_price_usd: Option<f64>,
+    pub best_external_deal_id: Option<String>,
 }
 
 fn clean_title_for_search(title: &str) -> String {
@@ -423,8 +437,37 @@ struct CheapSharkSearchItem {
 
 #[derive(Debug, Deserialize)]
 struct CheapSharkDeal {
-    #[serde(rename = "retailPrice")]
+    #[serde(rename = "storeID", default)]
+    store_id: String,
+    #[serde(rename = "dealID", default)]
+    deal_id: String,
+    #[serde(default)]
+    price: Option<String>,
+    #[serde(rename = "retailPrice", default)]
     retail_price: Option<String>,
+}
+
+fn cheapshark_official_store_name(store_id: &str) -> Option<&'static str> {
+    match store_id {
+        "2" => Some("GamersGate"),
+        "3" => Some("GreenManGaming"),
+        "7" => Some("GOG"),
+        "11" => Some("Humble Store"),
+        "15" => Some("Fanatical"),
+        "21" => Some("WinGameStore"),
+        "23" => Some("GameBillet"),
+        "24" => Some("Voidu"),
+        "25" => Some("Epic Games"),
+        "27" => Some("Gamesplanet"),
+        "28" => Some("Gamesload"),
+        "29" => Some("2Game"),
+        "30" => Some("IndieGala"),
+        "33" => Some("DLGamer"),
+        "34" => Some("Noctre"),
+        "35" => Some("DreamGame"),
+        "36" => Some("Nuuvem"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -518,10 +561,42 @@ fn parse_cheapshark_lookup(detail: CheapSharkGameLookup) -> Option<HistoricalLow
         }
     });
 
+    // Find cheapest active non-Steam authorized store deal (e.g. Nuuvem, Fanatical, GMG, Humble)
+    let mut best_ext: Option<(String, f64, String)> = None;
+    for d in &detail.deals {
+        if d.store_id == "1" || d.deal_id.is_empty() {
+            continue;
+        }
+        let Some(store_name) = cheapshark_official_store_name(&d.store_id) else {
+            continue;
+        };
+        let Some(deal_price) = d.price.as_deref().and_then(|s| s.parse::<f64>().ok()) else {
+            continue;
+        };
+        if deal_price <= 0.0 {
+            continue;
+        }
+        let is_better = match &best_ext {
+            Some((_, prev, _)) => deal_price < *prev,
+            None => true,
+        };
+        if is_better {
+            best_ext = Some((store_name.to_string(), deal_price, d.deal_id.clone()));
+        }
+    }
+
+    let (best_external_store, best_external_price_usd, best_external_deal_id) = match best_ext {
+        Some((s, p, id)) => (Some(s), Some(p), Some(id)),
+        None => (None, None, None),
+    };
+
     Some(HistoricalLowInfo {
         price_usd: Some(price_usd),
         max_discount_percent,
         date: Some(ever.date),
+        best_external_store,
+        best_external_price_usd,
+        best_external_deal_id,
     })
 }
 
@@ -572,9 +647,9 @@ struct ExchangeRateResponse {
     rates: Option<HashMap<String, f64>>,
 }
 
-/// Fetches current USD -> local currency exchange rate for the selected language/country.
-pub fn fetch_usd_exchange_rate(lang: AppLanguage) -> Option<f64> {
-    if lang.currency_code() == "USD" {
+/// Fetches current USD -> local currency exchange rate for the selected store currency.
+pub fn fetch_usd_exchange_rate(currency: StoreCurrency) -> Option<f64> {
+    if currency.code() == "USD" {
         return Some(1.0);
     }
     let agent = http_agent();
@@ -583,7 +658,7 @@ pub fn fetch_usd_exchange_rate(lang: AppLanguage) -> Option<f64> {
         .call()
         .ok()?;
     let parsed: ExchangeRateResponse = resp.into_json().ok()?;
-    parsed.rates?.get(lang.currency_code()).copied()
+    parsed.rates?.get(currency.code()).copied()
 }
 
 #[derive(Debug, Clone)]
@@ -882,4 +957,111 @@ fn send_callback_html(stream: &mut std::net::TcpStream, lang: AppLanguage, succe
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone)]
+pub struct AppUpdateInfo {
+    pub version: String,
+    pub release_url: String,
+    pub download_url: Option<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseResponse {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+fn parse_semver(raw: &str) -> (u64, u64, u64) {
+    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+    let mut parts = cleaned
+        .split('.')
+        .map(|p| p.split('-').next().unwrap_or("0").parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn preferred_asset_suffix() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-arm64.dmg"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "macos-x64.dmg"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows-x64.zip"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux-x64.tar.gz"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        ""
+    }
+}
+
+/// Checks GitHub Releases (`bradovik/steam-waitlist`) for a newer version than `APP_VERSION`.
+/// Returns `Ok(Some(info))` if a strictly newer version exists, or `Ok(None)` if up to date.
+pub fn check_latest_release() -> Result<Option<AppUpdateInfo>> {
+    let agent = http_agent();
+    let release: GitHubReleaseResponse = agent
+        .get("https://api.github.com/repos/bradovik/steam-waitlist/releases/latest")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .context("Falha ao consultar atualizações no GitHub")?
+        .into_json()
+        .context("Resposta inválida da API de releases do GitHub")?;
+
+    let latest_ver = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+
+    if parse_semver(&latest_ver) <= parse_semver(APP_VERSION) {
+        return Ok(None);
+    }
+
+    let suffix = preferred_asset_suffix();
+    let download_url = if !suffix.is_empty() {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name.to_lowercase().ends_with(suffix))
+            .map(|a| a.browser_download_url.clone())
+    } else {
+        None
+    };
+
+    let notes = release
+        .body
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
+
+    Ok(Some(AppUpdateInfo {
+        version: latest_ver,
+        release_url: release.html_url,
+        download_url,
+        notes,
+    }))
 }

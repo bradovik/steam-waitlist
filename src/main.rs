@@ -32,6 +32,9 @@ impl AssetSource for EmbeddedAssets {
             "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg")),
             "icons/flame.svg" => Some(include_bytes!("../assets/icons/flame.svg")),
             "icons/dollar.svg" => Some(include_bytes!("../assets/icons/dollar.svg")),
+            "icons/cart.svg" => Some(include_bytes!("../assets/icons/cart.svg")),
+            "icons/steam.svg" => Some(include_bytes!("../assets/icons/steam.svg")),
+            "icons/search.svg" => Some(include_bytes!("../assets/icons/search.svg")),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -67,6 +70,7 @@ fn open_or_focus_window(cx: &mut App) {
     let _ = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(900.0), px(620.0))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Waitlist".into()),
                 ..Default::default()
@@ -258,12 +262,21 @@ fn main() {
             cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
         }
 
+        let launched_at_login = system::was_launched_at_login();
         let entity = cx.new(|cx| WishlistApp::new(storage.clone(), cx));
+        let hide_dock = entity.read(cx).hide_dock_icon_on_close();
         cx.set_global(WaitlistGlobal { entity });
 
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         tray::init_system_tray(cx);
 
-        open_or_focus_window(cx);
+        if launched_at_login {
+            // Stay minimized/hidden in background (Menu Bar / System Tray) on OS login
+            if hide_dock {
+                system::set_dock_icon_visible(false);
+            }
+        } else {
+            open_or_focus_window(cx);
+        }
     });
 }

@@ -1,6 +1,7 @@
 use crate::api::{self, SteamSearchResult};
 use crate::models::{
-    AppLanguage, AppState, GameSource, LoadStatus, NotificationMode, OpenLinksIn, WishlistGame,
+    AppLanguage, AppState, GameSource, LoadStatus, NotificationMode, OpenLinksIn, PurchaseVerdict,
+    StoreCurrency, WishlistGame,
 };
 use crate::storage::Storage;
 use crate::system;
@@ -10,8 +11,8 @@ use directories::UserDirs;
 use gpui::{
     canvas, deferred, div, fill, img, point, prelude::*, px, relative, rgb, rgba, svg, Animation,
     AnimationExt, Bounds, ClickEvent, Context, ElementId, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, Length, MouseButton, ObjectFit, PathPromptOptions, Pixels, SharedString, Task,
-    TextRun, Window,
+    KeyDownEvent, Length, MouseButton, ObjectFit, PathPromptOptions, Pixels, ScrollHandle,
+    SharedString, Task, TextRun, Window,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -36,13 +37,14 @@ const STEAM_GREEN_BTN: u32 = 0x5c7e10;
 const STEAM_GREEN_BTN_HOVER: u32 = 0x6f9913;
 const STEAM_SALE_BADGE_BG: u32 = 0x4c6b22;
 const STEAM_SALE_LIME: u32 = 0xbeee11;
-const STEAM_PRICE_BOX: u32 = 0x344654;
+const STEAM_PRICE_BOX: u32 = 0x101a24;
 const STEAM_PRICE_STRIKE: u32 = 0x738895;
 const STEAM_PRICE_NORMAL: u32 = 0xacdbf5;
 const STEAM_TEXT: u32 = 0xffffff;
 const STEAM_TEXT_SEC: u32 = 0xc6d4df;
 const STEAM_TEXT_MUTED: u32 = 0x8f98a0;
 const STEAM_STAR_GOLD: u32 = 0xf5c518;
+const STEAM_TARGET_MINT: u32 = 0x10d996;
 const STEAM_DANGER_BG: u32 = 0x5c1f24;
 const STEAM_DANGER_HOVER: u32 = 0x7a272e;
 const STEAM_DANGER_BORDER: u32 = 0xc93b46;
@@ -88,15 +90,15 @@ impl FilterMode {
             (FilterMode::HistoricalLow, AppLanguage::JaJp) => "最安値",
             (FilterMode::HistoricalLow, _) => "Best Price",
 
-            (FilterMode::DeepDiscount50, AppLanguage::PtBr) => "Bom",
-            (FilterMode::DeepDiscount50, AppLanguage::EsEs) => "Bueno",
-            (FilterMode::DeepDiscount50, AppLanguage::JaJp) => "お得",
-            (FilterMode::DeepDiscount50, _) => "Good",
+            (FilterMode::DeepDiscount50, AppLanguage::PtBr) => "Desconto ≥ 50%",
+            (FilterMode::DeepDiscount50, AppLanguage::EsEs) => "Descuento ≥ 50%",
+            (FilterMode::DeepDiscount50, AppLanguage::JaJp) => "50%オフ以上",
+            (FilterMode::DeepDiscount50, _) => "50%+ Off",
 
-            (FilterMode::ExcellentDiscount75, AppLanguage::PtBr) => "Excelente",
-            (FilterMode::ExcellentDiscount75, AppLanguage::EsEs) => "Excelente",
-            (FilterMode::ExcellentDiscount75, AppLanguage::JaJp) => "超お得",
-            (FilterMode::ExcellentDiscount75, _) => "Excellent",
+            (FilterMode::ExcellentDiscount75, AppLanguage::PtBr) => "Desconto ≥ 75%",
+            (FilterMode::ExcellentDiscount75, AppLanguage::EsEs) => "Descuento ≥ 75%",
+            (FilterMode::ExcellentDiscount75, AppLanguage::JaJp) => "75%オフ以上",
+            (FilterMode::ExcellentDiscount75, _) => "75%+ Off",
 
             (FilterMode::ManualOnly, AppLanguage::PtBr) => "Fora da wishlist",
             (FilterMode::ManualOnly, AppLanguage::EsEs) => "Fuera de la wishlist",
@@ -170,6 +172,14 @@ enum OpenMenu {
     Sort,
     AutoRefresh,
     Language,
+    Currency,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePage {
+    Waitlist,
+    Cart,
+    Settings,
 }
 
 struct GameFetchResult {
@@ -311,7 +321,7 @@ fn shimmer_block(
     div()
         .w(width)
         .h(height)
-        .when(rounded, |el| el.rounded_sm())
+        .when(rounded, |el| el)
         .bg(rgb(0x233345))
         .relative()
         .overflow_hidden()
@@ -332,6 +342,43 @@ fn shimmer_block(
                     |el, delta| el.left(relative(-0.55 + delta * 1.65)),
                 ),
         )
+}
+
+/// Parses an ATM-masked currency string (e.g. "R$ 100,00" or "¥3,000") into cents.
+fn parse_price_to_cents(input: &str, currency: StoreCurrency) -> Option<u64> {
+    let digits: String = input.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let raw = digits.parse::<u64>().ok()?;
+    if raw == 0 {
+        return None;
+    }
+    if currency.has_decimals() {
+        Some(raw)
+    } else {
+        Some(raw.saturating_mul(100))
+    }
+}
+
+/// Formats raw ASCII digits typed by the user into an ATM-style currency mask
+/// (e.g. typing "1" -> "R$ 0,01", "10000" -> "R$ 100,00").
+fn format_atm_currency_input(raw: &str, currency: StoreCurrency) -> String {
+    let digits: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(10)
+        .collect();
+    let val = digits.parse::<u64>().unwrap_or(0);
+    if val == 0 {
+        return String::new();
+    }
+    let cents = if currency.has_decimals() {
+        val
+    } else {
+        val.saturating_mul(100)
+    };
+    currency.format_cents(cents)
 }
 
 fn default_dialog_dir() -> PathBuf {
@@ -357,6 +404,13 @@ pub struct WishlistApp {
     state: AppState,
     // Toolbar input: instant local search/filter inside the user's Waitlist
     list_filter_input: TextInputState,
+    // Toolbar input: optional max budget filter (e.g. "100" -> show games <= R$ 100)
+    budget_input: TextInputState,
+    // Steam Sale Planner: user-selected games to sum total cost & savings
+    planned_appids: HashSet<u64>,
+    // Visual-only "already bought" strikethrough/dim toggle inside the Cart page
+    checked_cart_appids: HashSet<u64>,
+    active_page: ActivePage,
     // Modal input: live Steam Store search to add or remove games
     steam_search_input: TextInputState,
     search_results: Vec<SteamSearchResult>,
@@ -365,9 +419,17 @@ pub struct WishlistApp {
     steam_input: TextInputState,
     show_add_game_modal: bool,
     show_steam_modal: bool,
-    show_settings_modal: bool,
     show_clear_modal: bool,
     show_welcome_modal: bool,
+    show_update_modal: bool,
+    detail_modal_appid: Option<u64>,
+    chart_hover_x: Option<f32>,
+    chart_plot_bounds: Arc<std::sync::Mutex<(f32, f32)>>,
+    main_scroll: ScrollHandle,
+    vscroll_drag: Option<(f32, f32)>,
+    is_checking_updates: bool,
+    available_update: Option<api::AppUpdateInfo>,
+    update_check_feedback: Option<String>,
     pending_remove_game: Option<(u64, String)>,
     filter: FilterMode,
     sort: SortMode,
@@ -410,6 +472,10 @@ impl WishlistApp {
             storage,
             state,
             list_filter_input: TextInputState::new(String::new(), cx.focus_handle()),
+            budget_input: TextInputState::new(String::new(), cx.focus_handle()),
+            planned_appids: HashSet::new(),
+            checked_cart_appids: HashSet::new(),
+            active_page: ActivePage::Waitlist,
             steam_search_input: TextInputState::new(String::new(), cx.focus_handle()),
             search_results: Vec::new(),
             is_searching: false,
@@ -417,9 +483,17 @@ impl WishlistApp {
             steam_input: TextInputState::new(steam_id, cx.focus_handle()),
             show_add_game_modal: false,
             show_steam_modal: false,
-            show_settings_modal: false,
             show_clear_modal: false,
             show_welcome_modal,
+            show_update_modal: false,
+            detail_modal_appid: None,
+            chart_hover_x: None,
+            chart_plot_bounds: Arc::new(std::sync::Mutex::new((0.0, 0.0))),
+            main_scroll: ScrollHandle::new(),
+            vscroll_drag: None,
+            is_checking_updates: false,
+            available_update: None,
+            update_check_feedback: None,
             pending_remove_game: None,
             filter: FilterMode::All,
             sort: SortMode::WishlistOrder,
@@ -449,6 +523,10 @@ impl WishlistApp {
             && (app.state.steam_persona_name.is_none() || app.state.steam_avatar_path.is_none())
         {
             app.fetch_steam_profile_async(cx);
+        }
+
+        if app.state.auto_check_updates {
+            app.check_for_updates(false, cx);
         }
 
         app.restart_auto_refresh_timer(cx);
@@ -533,18 +611,35 @@ impl WishlistApp {
 
         self.state.language = lang;
         self.open_menu = OpenMenu::None;
+        self.persist_state();
+        self.status_message = Some(lang.label().to_string());
+        cx.notify();
+    }
+
+    fn currency(&self) -> StoreCurrency {
+        self.state.currency
+    }
+
+    fn set_currency(&mut self, currency: StoreCurrency, cx: &mut Context<Self>) {
+        if self.state.currency == currency {
+            self.open_menu = OpenMenu::None;
+            cx.notify();
+            return;
+        }
+
+        let prev_cents = parse_price_to_cents(&self.budget_input.value, self.state.currency);
+        self.state.currency = currency;
+        if let Some(c) = prev_cents {
+            self.budget_input.set_value(currency.format_cents(c));
+        }
+        self.open_menu = OpenMenu::None;
         self.search_results.clear();
         self.persist_state();
 
         if !self.state.games.is_empty() {
             self.refresh_prices_fast(false, cx);
         } else {
-            self.status_message = Some(format!(
-                "{} {} ({})",
-                lang.flag(),
-                lang.country_label(),
-                lang.currency_code()
-            ));
+            self.status_message = Some(format!("{} {}", currency.flag(), currency.code()));
             cx.notify();
         }
     }
@@ -583,7 +678,11 @@ impl WishlistApp {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = OpenMenu::None;
-        self.show_settings_modal = true;
+        self.active_page = if self.active_page == ActivePage::Settings {
+            ActivePage::Waitlist
+        } else {
+            ActivePage::Settings
+        };
         cx.notify();
     }
 
@@ -593,7 +692,7 @@ impl WishlistApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_settings_modal = false;
+        self.active_page = ActivePage::Waitlist;
         cx.notify();
     }
 
@@ -633,6 +732,115 @@ impl WishlistApp {
         cx.notify();
     }
 
+    fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        self.state.auto_check_updates = !self.state.auto_check_updates;
+        self.persist_state();
+        cx.notify();
+    }
+
+    fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.is_checking_updates {
+            return;
+        }
+        self.is_checking_updates = true;
+        if manual {
+            self.update_check_feedback = None;
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { api::check_latest_release() })
+                .await;
+
+            let _ = this.update(&mut *cx, |app, cx| {
+                app.is_checking_updates = false;
+                let lang = app.lang();
+                match res {
+                    Ok(Some(info)) => {
+                        let already_dismissed = app
+                            .state
+                            .dismissed_update_version
+                            .as_deref()
+                            == Some(info.version.as_str());
+                        app.available_update = Some(info);
+                        app.update_check_feedback = None;
+                        if manual || !already_dismissed {
+                            app.show_update_modal = true;
+                        }
+                    }
+                    Ok(None) => {
+                        app.available_update = None;
+                        if manual {
+                            app.update_check_feedback = Some(match lang {
+                                AppLanguage::PtBr => {
+                                    format!("Você já está na versão mais recente (v{}).", api::APP_VERSION)
+                                }
+                                AppLanguage::EsEs => {
+                                    format!("Ya tienes la última versión (v{}).", api::APP_VERSION)
+                                }
+                                AppLanguage::JaJp => {
+                                    format!("最新バージョン（v{}）をご利用中です。", api::APP_VERSION)
+                                }
+                                _ => format!("You're up to date (v{}).", api::APP_VERSION),
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        if manual {
+                            app.update_check_feedback = Some(match lang {
+                                AppLanguage::PtBr => {
+                                    "Não foi possível verificar atualizações agora.".to_string()
+                                }
+                                AppLanguage::EsEs => {
+                                    "No se pudo comprobar actualizaciones ahora.".to_string()
+                                }
+                                AppLanguage::JaJp => {
+                                    "現在アップデートを確認できませんでした。".to_string()
+                                }
+                                _ => "Could not check for updates right now.".to_string(),
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_dismiss_update_modal(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_update_modal = false;
+        if let Some(ref upd) = self.available_update {
+            self.state.dismissed_update_version = Some(upd.version.clone());
+            self.persist_state();
+        }
+        cx.notify();
+    }
+
+    fn on_install_update_click(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref upd) = self.available_update {
+            let target = upd
+                .download_url
+                .as_deref()
+                .unwrap_or(upd.release_url.as_str());
+            cx.open_url(target);
+        }
+        self.show_update_modal = false;
+        cx.notify();
+    }
+
     // --- Local Waitlist Search Input (toolbar) ---
 
     fn on_list_filter_key_down(
@@ -641,11 +849,13 @@ impl WishlistApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.show_clear_modal
+        if self.active_page != ActivePage::Waitlist
+            || self.show_clear_modal
             || self.show_steam_modal
-            || self.show_settings_modal
             || self.show_add_game_modal
             || self.show_welcome_modal
+            || self.show_update_modal
+            || self.detail_modal_appid.is_some()
         {
             return;
         }
@@ -663,6 +873,309 @@ impl WishlistApp {
         let (changed, handled) = self.list_filter_input.handle_key(event, cx);
         if changed || handled {
             cx.notify();
+        }
+    }
+
+    fn on_budget_input_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_page != ActivePage::Waitlist
+            || self.show_clear_modal
+            || self.show_steam_modal
+            || self.show_add_game_modal
+            || self.show_welcome_modal
+            || self.show_update_modal
+            || self.detail_modal_appid.is_some()
+        {
+            return;
+        }
+
+        if event.keystroke.key == "escape" {
+            if self.budget_input.has_selection() {
+                self.budget_input.clear_selection();
+            } else {
+                self.budget_input.clear();
+            }
+            cx.notify();
+            return;
+        }
+
+        let currency = self.currency();
+        let key = event.keystroke.key.as_str();
+
+        if key == "backspace" || key == "delete" {
+            let mut digits: String = self
+                .budget_input
+                .value
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if self.budget_input.has_selection() {
+                digits.clear();
+            } else {
+                digits.pop();
+            }
+            let formatted = format_atm_currency_input(&digits, currency);
+            self.budget_input.set_value(formatted);
+            cx.notify();
+            return;
+        }
+
+        // Only accept digits (or paste/shortcuts like Cmd+A / Cmd+C / Cmd+V)
+        if let Some(ref ch) = event.keystroke.key_char {
+            if !event.keystroke.modifiers.platform && !event.keystroke.modifiers.control {
+                let new_digits: String = ch.chars().filter(|c| c.is_ascii_digit()).collect();
+                if new_digits.is_empty() {
+                    return;
+                }
+                let mut digits: String = if self.budget_input.has_selection() {
+                    String::new()
+                } else {
+                    self.budget_input
+                        .value
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .collect()
+                };
+                digits.push_str(&new_digits);
+                let formatted = format_atm_currency_input(&digits, currency);
+                self.budget_input.set_value(formatted);
+                cx.notify();
+                return;
+            }
+        }
+
+        let (changed, handled) = self.budget_input.handle_key(event, cx);
+        if changed {
+            let formatted = format_atm_currency_input(&self.budget_input.value, currency);
+            self.budget_input.set_value(formatted);
+        }
+        if changed || handled {
+            cx.notify();
+        }
+    }
+
+    fn toggle_planned_game(&mut self, appid: u64, cx: &mut Context<Self>) {
+        if self.planned_appids.remove(&appid) {
+            self.checked_cart_appids.remove(&appid);
+        } else {
+            self.planned_appids.insert(appid);
+        }
+        cx.notify();
+    }
+
+    fn toggle_cart_checked(&mut self, appid: u64, cx: &mut Context<Self>) {
+        if !self.checked_cart_appids.remove(&appid) {
+            self.checked_cart_appids.insert(appid);
+        }
+        cx.notify();
+    }
+
+    fn clear_planned_games(&mut self, cx: &mut Context<Self>) {
+        self.planned_appids.clear();
+        self.checked_cart_appids.clear();
+        cx.notify();
+    }
+
+    fn open_game_in_steam(&self, appid: u64, cx: &mut Context<Self>) {
+        let url = match self.state.open_links_in {
+            OpenLinksIn::SteamClient => format!("steam://store/{}", appid),
+            OpenLinksIn::Browser => format!("https://store.steampowered.com/app/{}/", appid),
+        };
+        cx.open_url(&url);
+    }
+
+    fn open_detail_modal(&mut self, appid: u64, cx: &mut Context<Self>) {
+        self.open_menu = OpenMenu::None;
+        self.chart_hover_x = None;
+        self.detail_modal_appid = Some(appid);
+        cx.notify();
+    }
+
+    fn on_close_detail_modal(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.detail_modal_appid = None;
+        self.chart_hover_x = None;
+        cx.notify();
+    }
+
+    /// Visible, clickable & draggable vertical scrollbar paired with `self.main_scroll`.
+    fn render_vertical_scrollbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let max_y: f32 = self.main_scroll.max_offset().height.into();
+        let bounds = self.main_scroll.bounds();
+        let view_h: f32 = bounds.size.height.into();
+
+        if max_y <= 1.0 || view_h <= 20.0 {
+            return div().w(px(0.0)).into_any_element();
+        }
+
+        let total_h = view_h + max_y;
+        let track_h = (view_h - 8.0).max(20.0);
+        let thumb_h = ((view_h / total_h) * track_h).clamp(32.0, track_h);
+        let scroll_y: f32 = (-f32::from(self.main_scroll.offset().y)).clamp(0.0, max_y);
+        let travel = (track_h - thumb_h).max(1.0);
+        let thumb_top = (scroll_y / max_y) * travel;
+        let is_dragging = self.vscroll_drag.is_some();
+
+        div()
+            .id("main-v-scrollbar")
+            .w(px(12.0))
+            .h_full()
+            .flex_shrink_0()
+            .py(px(4.0))
+            .px(px(2.0))
+            .bg(rgb(0x131d29))
+            .border_l_1()
+            .border_color(rgb(0x1f2f40))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    let mouse_y: f32 = ev.position.y.into();
+                    let cur_bounds = this.main_scroll.bounds();
+                    let cur_max_y: f32 = this.main_scroll.max_offset().height.into();
+                    let cur_view_h: f32 = cur_bounds.size.height.into();
+                    if cur_max_y <= 1.0 || cur_view_h <= 20.0 {
+                        return;
+                    }
+                    let track_top: f32 = f32::from(cur_bounds.top()) + 4.0;
+                    let t_h = (cur_view_h - 8.0).max(20.0);
+                    let th_h = ((cur_view_h / (cur_view_h + cur_max_y)) * t_h).clamp(32.0, t_h);
+                    let trv = (t_h - th_h).max(1.0);
+                    let cur_y = (-f32::from(this.main_scroll.offset().y)).clamp(0.0, cur_max_y);
+                    let cur_thumb_top = track_top + (cur_y / cur_max_y) * trv;
+
+                    let target_y = if mouse_y >= cur_thumb_top && mouse_y <= cur_thumb_top + th_h {
+                        cur_y
+                    } else {
+                        let rel = ((mouse_y - track_top - th_h * 0.5) / trv).clamp(0.0, 1.0);
+                        let next = rel * cur_max_y;
+                        let cur_off = this.main_scroll.offset();
+                        this.main_scroll.set_offset(point(cur_off.x, px(-next)));
+                        next
+                    };
+                    this.vscroll_drag = Some((mouse_y, target_y));
+                    cx.notify();
+                }),
+            )
+            .child(
+                div().relative().w_full().h_full().child(
+                    div()
+                        .absolute()
+                        .top(px(thumb_top))
+                        .left_0()
+                        .right_0()
+                        .h(px(thumb_h))
+                        .rounded_full()
+                        .bg(if is_dragging {
+                            rgb(STEAM_BLUE)
+                        } else {
+                            rgb(0x3a5670)
+                        })
+                        .hover(|s| s.bg(rgb(STEAM_BLUE))),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// Authentic Steam Store price block colored by deal status:
+    /// - New Record: gold badge (`#6b5310` / `#f5c518`)
+    /// - Best Price: Steam blue badge (`#1b4d7a` / `#66c0f4`)
+    /// - Regular Sale: classic Steam green (`#4c6b22` / `#beee11`)
+    fn render_steam_price_box(
+        game: &WishlistGame,
+        lang: AppLanguage,
+        currency: StoreCurrency,
+        usd_rate: Option<f64>,
+    ) -> impl IntoElement {
+        let on_sale = game.price.is_on_sale();
+        let base_price = game.price.display_base_price(lang, currency);
+        let current_price = game.price.display_current_price(lang, currency);
+        let is_new_record = game.price.is_new_historical_record(usd_rate);
+        let is_best_ever = game.price.is_at_historical_low(usd_rate);
+
+        let (badge_bg, badge_fg) = if is_new_record {
+            (rgb(0x6b5310), rgb(STEAM_STAR_GOLD))
+        } else if is_best_ever {
+            (rgb(0x1b4d7a), rgb(STEAM_BLUE))
+        } else {
+            (rgb(STEAM_SALE_BADGE_BG), rgb(STEAM_SALE_LIME))
+        };
+
+        if on_sale {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .p(px(2.0))
+                .bg(rgb(STEAM_PRICE_BOX))
+                .child(
+                    div()
+                        .h(px(34.0))
+                        .px(px(9.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(badge_bg)
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(badge_fg)
+                        .child(format!("-{}%", game.price.discount_percent)),
+                )
+                .child(
+                    div()
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .bg(rgb(STEAM_PRICE_BOX))
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(STEAM_PRICE_STRIKE))
+                                .line_through()
+                                .child(base_price),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(rgb(STEAM_TEXT))
+                                .child(current_price),
+                        ),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .p(px(2.0))
+                .bg(rgb(STEAM_PRICE_BOX))
+                .child(
+                    div()
+                        .h(px(34.0))
+                        .px(px(11.0))
+                        .bg(rgb(STEAM_PRICE_BOX))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(rgb(STEAM_TEXT))
+                        .child(current_price),
+                )
         }
     }
 
@@ -701,6 +1214,7 @@ impl WishlistApp {
         }
 
         let lang = self.lang();
+        let currency = self.currency();
         self.is_searching = true;
         cx.notify();
 
@@ -714,7 +1228,7 @@ impl WishlistApp {
             let q = query.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { api::search_steam_games(&q, lang) })
+                .spawn(async move { api::search_steam_games(&q, lang, currency) })
                 .await;
 
             let _ = this.update(&mut *cx, |app, cx| {
@@ -776,6 +1290,7 @@ impl WishlistApp {
         }
 
         let lang = self.lang();
+        let currency = self.currency();
         let mut game =
             WishlistGame::new_pending(result.appid, 0, Utc::now().timestamp(), GameSource::Manual);
         game.name = Some(result.name.clone());
@@ -795,12 +1310,12 @@ impl WishlistApp {
                 .background_executor()
                 .spawn(async move {
                     let rate = if need_rate {
-                        api::fetch_usd_exchange_rate(lang)
+                        api::fetch_usd_exchange_rate(currency)
                     } else {
                         None
                     };
-                    let details =
-                        api::fetch_steam_app_details(appid, lang).map_err(|e| e.to_string());
+                    let details = api::fetch_steam_app_details(appid, lang, currency)
+                        .map_err(|e| e.to_string());
                     let mut cover_path = None;
                     let mut title_for_hist = fallback_title;
                     let mut is_paid = false;
@@ -870,6 +1385,9 @@ impl WishlistApp {
                                 .or(game.price.historical_max_discount);
                             game.price.historical_low_date =
                                 hist.date.or(game.price.historical_low_date);
+                            game.price.best_external_store = hist.best_external_store;
+                            game.price.best_external_price_usd = hist.best_external_price_usd;
+                            game.price.best_external_deal_id = hist.best_external_deal_id;
                             game.price.historical_checked_at = Some(Utc::now());
                         }
                         api::CheapSharkLookup::NotFound => {
@@ -914,6 +1432,7 @@ impl WishlistApp {
         }
 
         self.state.games.retain(|g| g.appid != appid);
+        self.planned_appids.remove(&appid);
         self.persist_state();
         cx.notify();
     }
@@ -1238,6 +1757,7 @@ impl WishlistApp {
         };
 
         let lang = self.lang();
+        let currency = self.currency();
         if self.state.steam_id != steam_id {
             self.state.steam_persona_name = None;
             self.state.steam_avatar_path = None;
@@ -1267,7 +1787,7 @@ impl WishlistApp {
                 .background_executor()
                 .spawn(async move {
                     let wishlist = api::fetch_wishlist(&sid_clone);
-                    let rate = api::fetch_usd_exchange_rate(lang);
+                    let rate = api::fetch_usd_exchange_rate(currency);
                     let profile = api::fetch_steam_profile(&sid_clone).map(|p| {
                         let avatar_path = p.avatar_url.as_deref().and_then(|url| {
                             let bytes = api::download_cover_image(url).ok()?;
@@ -1340,7 +1860,7 @@ impl WishlistApp {
                 return;
             }
 
-            Self::run_progressive_enrichment(this, cx, storage, targets, lang).await;
+            Self::run_progressive_enrichment(this, cx, storage, targets, lang, currency).await;
         }));
     }
 
@@ -1358,6 +1878,7 @@ impl WishlistApp {
 
     fn refresh_prices_fast(&mut self, is_auto: bool, cx: &mut Context<Self>) {
         let lang = self.lang();
+        let currency = self.currency();
         let linked_steam_id = self.state.steam_id.trim().to_string();
 
         if self.state.games.is_empty() && linked_steam_id.is_empty() {
@@ -1389,15 +1910,15 @@ impl WishlistApp {
         self.status_message = Some(match (lang, is_auto) {
             (AppLanguage::PtBr, true) => "Auto-atualização: sincronizando...".to_string(),
             (AppLanguage::PtBr, false) => {
-                format!("Atualizando preços ({})...", lang.currency_code())
+                format!("Atualizando preços ({})...", currency.code())
             }
             (AppLanguage::EsEs, true) => "Auto-actualización: sincronizando...".to_string(),
             (AppLanguage::EsEs, false) => {
-                format!("Actualizando precios ({})...", lang.currency_code())
+                format!("Actualizando precios ({})...", currency.code())
             }
-            (AppLanguage::JaJp, _) => format!("更新中 ({})...", lang.currency_code()),
+            (AppLanguage::JaJp, _) => format!("更新中 ({})...", currency.code()),
             (_, true) => "Auto-refresh: syncing...".to_string(),
-            (_, false) => format!("Updating prices ({})...", lang.currency_code()),
+            (_, false) => format!("Updating prices ({})...", currency.code()),
         });
         cx.notify();
 
@@ -1413,7 +1934,7 @@ impl WishlistApp {
                     } else {
                         None
                     };
-                    let rate = api::fetch_usd_exchange_rate(lang);
+                    let rate = api::fetch_usd_exchange_rate(currency);
                     (wl, rate)
                 })
                 .await;
@@ -1461,7 +1982,7 @@ impl WishlistApp {
                 let batch_len = ids.len();
                 let batch_res = cx
                     .background_executor()
-                    .spawn(async move { api::fetch_batch_prices(&ids, lang) })
+                    .spawn(async move { api::fetch_batch_prices(&ids, currency) })
                     .await;
 
                 done += batch_len;
@@ -1494,6 +2015,10 @@ impl WishlistApp {
                                     (None, Some(b)) => Some(b),
                                     (None, None) => None,
                                 };
+                                if let Some(cur) = fresh_price.current_cents {
+                                    game.price
+                                        .record_price_point(cur, fresh_price.discount_percent);
+                                }
                                 game.last_fetched_at = Some(Utc::now());
 
                                 let now_on_sale = game.price.is_on_sale();
@@ -1525,7 +2050,7 @@ impl WishlistApp {
                                 if should_notify {
                                     notified_games.push((
                                         game.display_name(),
-                                        game.price.display_current_price(lang),
+                                        game.price.display_current_price(lang, currency),
                                         game.price.discount_percent,
                                         now_best,
                                     ));
@@ -1571,7 +2096,15 @@ impl WishlistApp {
 
             // Stage 2: Enrich any newly added / pending games (Steam Phase 1 + CheapShark Phase 2)
             let rate_limited = if !pending_ids.is_empty() {
-                Self::run_progressive_enrichment(this.clone(), cx, storage, pending_ids, lang).await
+                Self::run_progressive_enrichment(
+                    this.clone(),
+                    cx,
+                    storage,
+                    pending_ids,
+                    lang,
+                    currency,
+                )
+                .await
             } else {
                 Self::run_cheapshark_records_phase(this.clone(), cx).await
             };
@@ -1631,7 +2164,6 @@ impl WishlistApp {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = OpenMenu::None;
-        self.show_settings_modal = false;
         self.show_clear_modal = true;
         cx.notify();
     }
@@ -1654,11 +2186,14 @@ impl WishlistApp {
     ) {
         let keep_interval = self.state.auto_refresh_minutes;
         let keep_lang = self.state.language;
+        let keep_currency = self.state.currency;
         let keep_notif = self.state.notification_mode;
         let keep_open_in = self.state.open_links_in;
         let keep_login = self.state.launch_at_login;
         let keep_hide_dock = self.state.hide_dock_icon_on_close;
         let keep_welcome = self.state.has_seen_welcome;
+        let keep_auto_upd = self.state.auto_check_updates;
+        let keep_dismissed_upd = self.state.dismissed_update_version.clone();
 
         self.sync_task = None;
         self.is_syncing = false;
@@ -1667,14 +2202,22 @@ impl WishlistApp {
         self.state = AppState {
             auto_refresh_minutes: keep_interval,
             language: keep_lang,
+            currency: keep_currency,
             notification_mode: keep_notif,
             open_links_in: keep_open_in,
             launch_at_login: keep_login,
             hide_dock_icon_on_close: keep_hide_dock,
             has_seen_welcome: keep_welcome,
+            auto_check_updates: keep_auto_upd,
+            dismissed_update_version: keep_dismissed_upd,
             ..Default::default()
         };
         self.steam_input.clear();
+        self.planned_appids.clear();
+        self.checked_cart_appids.clear();
+        self.active_page = ActivePage::Waitlist;
+        self.detail_modal_appid = None;
+        self.budget_input.clear();
         self.filter = FilterMode::All;
         self.sort = SortMode::WishlistOrder;
         self.progress_done = 0;
@@ -1827,6 +2370,7 @@ impl WishlistApp {
         }
 
         let lang = self.lang();
+        let currency = self.currency();
         self.is_syncing = true;
         self.error_message = None;
         self.rate_limit_notice = None;
@@ -1835,7 +2379,7 @@ impl WishlistApp {
 
         let storage = self.storage.clone();
         self.sync_task = Some(cx.spawn(async move |this, cx| {
-            Self::run_progressive_enrichment(this, cx, storage, targets, lang).await;
+            Self::run_progressive_enrichment(this, cx, storage, targets, lang, currency).await;
         }));
     }
 
@@ -1848,6 +2392,10 @@ impl WishlistApp {
                     let prev_hist_max_disc = game.price.historical_max_discount;
                     let prev_hist_date = game.price.historical_low_date;
                     let prev_hist_checked = game.price.historical_checked_at;
+                    let prev_ext_store = game.price.best_external_store.clone();
+                    let prev_ext_price = game.price.best_external_price_usd;
+                    let prev_ext_deal = game.price.best_external_deal_id.clone();
+                    let prev_history = game.price.price_history.clone();
 
                     if game.name.is_none() {
                         game.name = Some(det.name);
@@ -1860,6 +2408,10 @@ impl WishlistApp {
                     }
 
                     let mut new_price = det.price;
+                    new_price.price_history = prev_history;
+                    if let Some(cur) = new_price.current_cents {
+                        new_price.record_price_point(cur, new_price.discount_percent);
+                    }
                     new_price.lowest_observed_cents =
                         match (prev_lowest_observed, new_price.current_cents) {
                             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1874,12 +2426,18 @@ impl WishlistApp {
                             new_price.historical_max_discount =
                                 hist.max_discount_percent.or(prev_hist_max_disc);
                             new_price.historical_low_date = hist.date.or(prev_hist_date);
+                            new_price.best_external_store = hist.best_external_store;
+                            new_price.best_external_price_usd = hist.best_external_price_usd;
+                            new_price.best_external_deal_id = hist.best_external_deal_id;
                             new_price.historical_checked_at = Some(Utc::now());
                         }
                         Some(api::CheapSharkLookup::NotFound) => {
                             new_price.historical_low_usd = prev_hist_usd;
                             new_price.historical_max_discount = prev_hist_max_disc;
                             new_price.historical_low_date = prev_hist_date;
+                            new_price.best_external_store = prev_ext_store;
+                            new_price.best_external_price_usd = prev_ext_price;
+                            new_price.best_external_deal_id = prev_ext_deal;
                             new_price.historical_checked_at = Some(Utc::now());
                         }
                         Some(api::CheapSharkLookup::RateLimited)
@@ -1888,6 +2446,9 @@ impl WishlistApp {
                             new_price.historical_low_usd = prev_hist_usd;
                             new_price.historical_max_discount = prev_hist_max_disc;
                             new_price.historical_low_date = prev_hist_date;
+                            new_price.best_external_store = prev_ext_store;
+                            new_price.best_external_price_usd = prev_ext_price;
+                            new_price.best_external_deal_id = prev_ext_deal;
                             new_price.historical_checked_at = prev_hist_checked;
                         }
                     }
@@ -1923,6 +2484,7 @@ impl WishlistApp {
         storage: Storage,
         targets: Vec<u64>,
         lang: AppLanguage,
+        currency: StoreCurrency,
     ) -> bool {
         let total = targets.len();
 
@@ -1958,8 +2520,8 @@ impl WishlistApp {
             let result: GameFetchResult = cx
                 .background_executor()
                 .spawn(async move {
-                    let details =
-                        api::fetch_steam_app_details(appid, lang).map_err(|e| e.to_string());
+                    let details = api::fetch_steam_app_details(appid, lang, currency)
+                        .map_err(|e| e.to_string());
 
                     let mut cover_path = existing_cover;
                     if let Ok(ref det) = details {
@@ -2165,6 +2727,12 @@ impl WishlistApp {
                                             .or(game.price.historical_max_discount);
                                         game.price.historical_low_date =
                                             h.date.or(game.price.historical_low_date);
+                                        game.price.best_external_store =
+                                            h.best_external_store.clone();
+                                        game.price.best_external_price_usd =
+                                            h.best_external_price_usd;
+                                        game.price.best_external_deal_id =
+                                            h.best_external_deal_id.clone();
                                     }
                                 }
                             }
@@ -2191,6 +2759,866 @@ impl WishlistApp {
         false
     }
 
+    /// Compact max-budget filter input in the toolbar ("Até R$ 100,00")
+    fn render_budget_box(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
+        let currency = self.currency();
+        let is_focused = self.budget_input.focus.is_focused(window);
+        let is_empty = self.budget_input.value.is_empty();
+        let is_active = parse_price_to_cents(&self.budget_input.value, currency).is_some();
+
+        let prefix = match lang {
+            AppLanguage::PtBr => "Até",
+            AppLanguage::EsEs => "Hasta",
+            AppLanguage::JaJp => "上限",
+            _ => "Max",
+        };
+        let placeholder = currency.placeholder_example();
+
+        div()
+            .id("waitlist-budget-input")
+            .w(px(148.0))
+            .flex_shrink_0()
+            .h(px(34.0))
+            .px(px(9.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            
+            .bg(rgb(STEAM_INPUT_BG))
+            .border_1()
+            .border_color(if is_focused || is_active {
+                rgb(STEAM_SALE_LIME)
+            } else {
+                rgb(STEAM_BORDER)
+            })
+            .hover(|s| {
+                s.border_color(if is_focused || is_active {
+                    rgb(STEAM_SALE_LIME)
+                } else {
+                    rgb(0x4b7496)
+                })
+            })
+            .cursor_text()
+            .track_focus(&self.budget_input.focus)
+            .on_key_down(cx.listener(Self::on_budget_input_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev, window, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = OpenMenu::None;
+                    window.focus(&this.budget_input.focus);
+                    this.budget_input.handle_mouse_down(ev);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev, _w, cx| {
+                if this.budget_input.handle_mouse_move(ev) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, _cx| {
+                    this.budget_input.handle_mouse_up();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, _cx| {
+                    this.budget_input.handle_mouse_up();
+                }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_active {
+                        rgb(STEAM_SALE_LIME)
+                    } else {
+                        rgb(STEAM_TEXT_MUTED)
+                    })
+                    .child(prefix),
+            )
+            .child(self.budget_input.render_canvas(placeholder, is_focused))
+            .when(!is_empty, |el| {
+                el.child(
+                    div()
+                        .id("btn-clear-budget")
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        
+                        .hover(|s| s.bg(rgb(STEAM_BTN_SEC_HOVER)).text_color(rgb(STEAM_TEXT)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(STEAM_TEXT_MUTED))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            this.budget_input.clear();
+                            cx.notify();
+                        }))
+                        .child("×"),
+                )
+            })
+    }
+
+    /// Dedicated Steam-style Cart / Sale Planner page (compact 1-game-per-row table).
+    fn render_cart_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
+        let currency = self.currency();
+        let usd_rate = self.state.usd_to_brl;
+        let max_budget = parse_price_to_cents(&self.budget_input.value, currency);
+
+        let planned_games: Vec<&WishlistGame> = self
+            .state
+            .games
+            .iter()
+            .filter(|g| self.planned_appids.contains(&g.appid))
+            .collect();
+
+        let count = planned_games.len();
+        let mut base_total_cents = 0u64;
+        let mut total_cents = 0u64;
+        let mut savings_cents = 0u64;
+
+        for game in &planned_games {
+            if !game.price.is_free {
+                if let Some(cur) = game.price.current_cents {
+                    total_cents = total_cents.saturating_add(cur);
+                    let base = game.price.base_cents.unwrap_or(cur).max(cur);
+                    base_total_cents = base_total_cents.saturating_add(base);
+                    if base > cur {
+                        savings_cents = savings_cents.saturating_add(base - cur);
+                    }
+                }
+            }
+        }
+
+        let (
+            btn_back,
+            page_title,
+            count_lbl,
+            base_total_lbl,
+            pay_lbl,
+            save_lbl,
+            within_lbl,
+            over_lbl,
+            btn_clear,
+            col_game,
+            col_verdict,
+            col_record,
+            col_price,
+            col_action,
+            empty_title,
+            empty_sub,
+        ) = match lang {
+            AppLanguage::PtBr => (
+                "← Voltar para Waitlist",
+                "CARRINHO DE COMPRAS",
+                if count == 1 {
+                    "1 jogo selecionado".to_string()
+                } else {
+                    format!("{} jogos selecionados", count)
+                },
+                "Valor total",
+                "A pagar",
+                "Economia",
+                "Cabe no orçamento ✓",
+                "Acima do orçamento",
+                "Limpar carrinho",
+                "JOGO",
+                "VEREDITO",
+                "RECORDE",
+                "PREÇO",
+                "AÇÃO",
+                "Seu carrinho está vazio",
+                "Clique no ícone de carrinho nos cards da Waitlist para planejar sua compra.",
+            ),
+            AppLanguage::EsEs => (
+                "← Volver a Waitlist",
+                "CARRITO DE COMPRAS",
+                format!("{} juegos seleccionados", count),
+                "Valor total",
+                "A pagar",
+                "Ahorro",
+                "Dentro del presupuesto ✓",
+                "Supera el presupuesto",
+                "Vaciar carrito",
+                "JUEGO",
+                "VEREDICTO",
+                "RÉCORD",
+                "PRECIO",
+                "ACCIÓN",
+                "Tu carrito está vacío",
+                "Pulsa el icono de carrito en las tarjetas de la Waitlist para planificar tu compra.",
+            ),
+            AppLanguage::JaJp => (
+                "← Waitlistに戻る",
+                "購入カート",
+                format!("{}件のゲームを選択中", count),
+                "定価合計",
+                "お支払い",
+                "割引額",
+                "予算内 ✓",
+                "予算オーバー",
+                "カートを空にする",
+                "ゲーム",
+                "買い時判定",
+                "最安値記録",
+                "価格",
+                "操作",
+                "カートは空です",
+                "Waitlistのカードにあるカートアイコンを押して購入プランに追加できます。",
+            ),
+            _ => (
+                "← Back to Waitlist",
+                "SHOPPING CART",
+                if count == 1 {
+                    "1 game selected".to_string()
+                } else {
+                    format!("{} games selected", count)
+                },
+                "Full value",
+                "To pay",
+                "You save",
+                "Within budget ✓",
+                "Over budget",
+                "Clear cart",
+                "GAME",
+                "VERDICT",
+                "ALL-TIME LOW",
+                "PRICE",
+                "ACTION",
+                "Your cart is empty",
+                "Click the cart icon on any Waitlist card to plan your next Steam purchase.",
+            ),
+        };
+
+        let budget_badge = max_budget.map(|b| {
+            if total_cents <= b {
+                (true, within_lbl.to_string())
+            } else {
+                (
+                    false,
+                    format!("{} (+{})", over_lbl, currency.format_cents(total_cents - b)),
+                )
+            }
+        });
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            // Top Summary & Navigation Bar (responsive wrap)
+            .child(
+                div()
+                    .w_full()
+                    .p(px(14.0))
+                    .bg(rgb(STEAM_SUBHEADER))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(14.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("btn-cart-back")
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgb(STEAM_BTN_SEC))
+                                    .hover(|s| {
+                                        s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                            .text_color(rgb(STEAM_TEXT))
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(STEAM_TEXT_SEC))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.active_page = ActivePage::Waitlist;
+                                        cx.notify();
+                                    }))
+                                    .child(btn_back),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(
+                                                svg()
+                                                    .path("icons/cart.svg")
+                                                    .size(px(15.0))
+                                                    .text_color(rgb(STEAM_SALE_LIME)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(STEAM_TEXT))
+                                                    .child(page_title),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(STEAM_TEXT_MUTED))
+                                            .child(count_lbl),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(14.0))
+                            .when(count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_end()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                .child(base_total_lbl),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(STEAM_TEXT_SEC))
+                                                .when(savings_cents > 0, |t| t.line_through())
+                                                .child(currency.format_cents(base_total_cents)),
+                                        ),
+                                )
+                                .child(div().w(px(1.0)).h(px(26.0)).bg(rgb(0x2a3748)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_end()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                .child(pay_lbl),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(STEAM_SALE_LIME))
+                                                .child(currency.format_cents(total_cents)),
+                                        ),
+                                )
+                                .child(div().w(px(1.0)).h(px(26.0)).bg(rgb(0x2a3748)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_end()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                .child(save_lbl),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if savings_cents > 0 {
+                                                    rgb(STEAM_BLUE)
+                                                } else {
+                                                    rgb(STEAM_TEXT_MUTED)
+                                                })
+                                                .child(currency.format_cents(savings_cents)),
+                                        ),
+                                )
+                                .when_some(budget_badge, |r, (fits, text)| {
+                                    r.child(
+                                        div()
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            
+                                            .bg(if fits {
+                                                rgba(0x4c6b2244)
+                                            } else {
+                                                rgba(0xc93b4633)
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if fits {
+                                                rgb(STEAM_SALE_LIME)
+                                            } else {
+                                                rgb(0xff9e9e)
+                                            })
+                                            .child(text),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("btn-cart-clear-all")
+                                        .h(px(32.0))
+                                        .px(px(12.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgb(STEAM_DANGER_BG))
+                                        .hover(|s| s.bg(rgb(STEAM_DANGER_HOVER)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffb4b4))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.clear_planned_games(cx);
+                                        }))
+                                        .child(btn_clear),
+                                )
+                            }),
+                    ),
+            )
+            // Table or Empty State
+            .child(if planned_games.is_empty() {
+                div()
+                    .w_full()
+                    .py(px(72.0))
+                    
+                    .bg(rgb(STEAM_SUBHEADER))
+                    .border_1()
+                    .border_color(rgb(0x233547))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(
+                        svg()
+                            .path("icons/cart.svg")
+                            .size(px(32.0))
+                            .text_color(rgb(STEAM_TEXT_MUTED)),
+                    )
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(STEAM_TEXT_SEC))
+                            .child(empty_title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(STEAM_TEXT_MUTED))
+                            .child(empty_sub),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .bg(rgb(STEAM_CARD_BG))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    // Compact Table Header
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .bg(rgb(STEAM_TOPBAR))
+                            .border_b_1()
+                            .border_color(rgb(0x233547))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(col_game),
+                            )
+                            .child(
+                                div()
+                                    .w(px(90.0))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(col_verdict),
+                            )
+                            .child(
+                                div()
+                                    .w(px(155.0))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(col_record),
+                            )
+                            .child(
+                                div()
+                                    .w(px(155.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(col_price),
+                            )
+                            .child(
+                                div()
+                                    .w(px(176.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(col_action),
+                            ),
+                    )
+                    // Compact Table Rows (1 game per row)
+                    .children(planned_games.into_iter().enumerate().map(|(idx, game)| {
+                        let appid = game.appid;
+                        let is_checked = self.checked_cart_appids.contains(&appid);
+                        let hist_low = game
+                            .price
+                            .display_historical_low(currency, usd_rate)
+                            .unwrap_or_else(|| "—".to_string());
+                        let verdict = game.purchase_verdict(usd_rate);
+                        let ext_deal = game
+                            .price
+                            .cheaper_external_deal(usd_rate)
+                            .map(|(s, _c, d)| (s.to_string(), d.to_string()));
+                        let row_bg_hex: u32 = if idx % 2 == 0 {
+                            STEAM_CARD_BG
+                        } else {
+                            0x192534
+                        };
+                        let row_bg = rgb(row_bg_hex);
+
+                        let verdict_el = match verdict {
+                            Some(v @ PurchaseVerdict::BuyNow) => div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .bg(rgba(0x10d99626))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(STEAM_TARGET_MINT))
+                                .child(v.label(lang))
+                                .into_any_element(),
+                            Some(v @ PurchaseVerdict::GoodDeal) => div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .bg(rgba(0x66c0f422))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(STEAM_BLUE))
+                                .child(v.label(lang))
+                                .into_any_element(),
+                            Some(v @ PurchaseVerdict::Wait) => div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .bg(rgba(0xf5c51822))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(STEAM_STAR_GOLD))
+                                .child(v.label(lang))
+                                .into_any_element(),
+                            None => div()
+                                .text_xs()
+                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                .child("—")
+                                .into_any_element(),
+                        };
+
+                        let thumb_el = if let Some(ref path) = game.cover_path {
+                            div()
+                                .w(px(76.0))
+                                .h(px(36.0))
+                                .flex_shrink_0()
+                                
+                                .overflow_hidden()
+                                .bg(rgb(STEAM_INPUT_BG))
+                                .child(
+                                    img(path.clone())
+                                        .w(px(76.0))
+                                        .h(px(36.0))
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w(px(76.0))
+                                .h(px(36.0))
+                                .flex_shrink_0()
+                                
+                                .bg(rgb(STEAM_INPUT_BG))
+                                .border_1()
+                                .border_color(rgb(STEAM_BORDER))
+                                .into_any_element()
+                        };
+
+                        div()
+                            .id(SharedString::from(format!("cart-row-{}", appid)))
+                            .w_full()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .bg(row_bg)
+                            .when(is_checked, |row| row.opacity(0.42))
+                            .hover(|s| s.bg(rgb(STEAM_CARD_HOVER)))
+                            .cursor_pointer()
+                            .border_b_1()
+                            .border_color(rgb(0x213244))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.0))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.toggle_cart_checked(appid, cx);
+                            }))
+                            // Col 1: Cover + Title (ping-pong marquee; strikethrough when marked as bought)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(200.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(thumb_el)
+                                    .child(if is_checked {
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(STEAM_TEXT_MUTED))
+                                            .line_through()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(game.display_name())
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(marquee_text(
+                                                game.display_name(),
+                                                px(14.0),
+                                                px(20.0),
+                                                FontWeight::SEMIBOLD,
+                                                STEAM_TEXT,
+                                                row_bg_hex,
+                                            ))
+                                            .into_any_element()
+                                    }),
+                            )
+                            // Col 2: Verdict
+                            .child(
+                                div()
+                                    .w(px(90.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(verdict_el),
+                            )
+                            // Col 3: Historical Low
+                            .child(
+                                div()
+                                    .w(px(155.0))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(rgb(STEAM_TEXT_SEC))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(hist_low),
+                            )
+                            // Col 4: Standard Clean Price (final price bold in status color)
+                            .child({
+                                let on_sale = game.price.is_on_sale();
+                                let base_price = game.price.display_base_price(lang, currency);
+                                let current_price = game.price.display_current_price(lang, currency);
+                                let is_new_rec = game.price.is_new_historical_record(usd_rate);
+                                let is_best = game.price.is_at_historical_low(usd_rate);
+                                let price_color = if is_new_rec {
+                                    rgb(STEAM_STAR_GOLD)
+                                } else if is_best {
+                                    rgb(STEAM_BLUE)
+                                } else if on_sale {
+                                    rgb(STEAM_SALE_LIME)
+                                } else {
+                                    rgb(STEAM_TEXT)
+                                };
+
+                                div()
+                                    .w(px(155.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .justify_center()
+                                    .when(on_sale, |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(price_color)
+                                                        .child(format!(
+                                                            "-{}%",
+                                                            game.price.discount_percent
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(rgb(STEAM_PRICE_STRIKE))
+                                                        .line_through()
+                                                        .child(base_price),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(price_color)
+                                            .child(current_price),
+                                    )
+                            })
+                            // Col 5: Cheaper External Store (if any) + 1:1 Steam Logo Button + Remove
+                            .child(
+                                div()
+                                    .w(px(176.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(6.0))
+                                    .when_some(ext_deal, |row, (store, deal_id)| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "cart-ext-{}",
+                                                    appid
+                                                )))
+                                                .h(px(28.0))
+                                                .px(px(9.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .bg(rgba(0x10d9961f))
+                                                .hover(|s| s.bg(rgba(0x10d99638)))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(STEAM_TARGET_MINT))
+                                                .on_click(move |_ev, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.open_url(&format!(
+                                                        "https://www.cheapshark.com/redirect?dealID={}",
+                                                        deal_id
+                                                    ));
+                                                })
+                                                .child(format!("↗ {}", store)),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("cart-open-{}", appid)))
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(rgb(STEAM_BTN_SEC))
+                                            .hover(|s| s.bg(rgb(STEAM_BLUE_BTN)))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.open_game_in_steam(appid, cx);
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/steam.svg")
+                                                    .size(px(15.0))
+                                                    .text_color(rgb(STEAM_TEXT)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("cart-rm-{}", appid)))
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(rgba(0xffffff0a))
+                                            .hover(|s| {
+                                                s.bg(rgb(STEAM_DANGER_BG))
+                                                    .text_color(rgb(0xffb4b4))
+                                            })
+                                            .cursor_pointer()
+                                            .text_sm()
+                                            .text_color(rgb(STEAM_TEXT_MUTED))
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_planned_game(appid, cx);
+                                            }))
+                                            .child("×"),
+                                    ),
+                            )
+                    }))
+                    .into_any_element()
+            })
+    }
+
     /// Instant local search input for filtering games already in your Waitlist.
     fn render_list_filter_box(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang();
@@ -2214,7 +3642,7 @@ impl WishlistApp {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .rounded_sm()
+            
             .bg(rgb(STEAM_INPUT_BG))
             .border_1()
             .border_color(if is_focused {
@@ -2235,6 +3663,7 @@ impl WishlistApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev, window, cx| {
+                    cx.stop_propagation();
                     this.open_menu = OpenMenu::None;
                     window.focus(&this.list_filter_input.focus);
                     this.list_filter_input.handle_mouse_down(ev);
@@ -2258,7 +3687,13 @@ impl WishlistApp {
                     this.list_filter_input.handle_mouse_up();
                 }),
             )
-            .child(div().text_xs().text_color(rgb(STEAM_TEXT_MUTED)).child("⌕"))
+            .child(
+                svg()
+                    .path("icons/search.svg")
+                    .size(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(rgb(STEAM_TEXT_MUTED)),
+            )
             .child(self.list_filter_input.render_canvas(placeholder, is_focused))
             .when(!is_empty, |el| {
                 el.child(
@@ -2270,7 +3705,7 @@ impl WishlistApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded_sm()
+                        
                         .bg(rgb(STEAM_BTN_SEC))
                         .hover(|s| s.bg(rgb(STEAM_BTN_SEC_HOVER)).text_color(rgb(STEAM_TEXT)))
                         .cursor_pointer()
@@ -2355,10 +3790,8 @@ impl WishlistApp {
                         .max_h(relative(0.88))
                         .flex()
                         .flex_col()
-                        .rounded_sm()
+                        
                         .bg(rgb(STEAM_BG))
-                        .border_1()
-                        .border_color(rgb(STEAM_BORDER))
                         .shadow_lg()
                         .overflow_hidden()
                         .on_click(|_ev, _w, cx| cx.stop_propagation())
@@ -2390,7 +3823,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .hover(|s| {
                                             s.bg(rgb(STEAM_BTN_SEC_HOVER))
                                                 .text_color(rgb(STEAM_TEXT))
@@ -2419,7 +3852,7 @@ impl WishlistApp {
                                         .flex_row()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .rounded_sm()
+                                        
                                         .bg(rgb(STEAM_INPUT_BG))
                                         .border_1()
                                         .border_color(if is_focused {
@@ -2476,7 +3909,7 @@ impl WishlistApp {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded_sm()
+                                                    
                                                     .hover(|s| {
                                                         s.bg(rgb(STEAM_BTN_SEC_HOVER))
                                                             .text_color(rgb(STEAM_TEXT))
@@ -2506,7 +3939,7 @@ impl WishlistApp {
                                         .w_full()
                                         .min_h(px(220.0))
                                         .max_h(px(320.0))
-                                        .rounded_sm()
+                                        
                                         .bg(rgb(STEAM_SUBHEADER))
                                         .border_1()
                                         .border_color(rgb(0x233547))
@@ -2636,7 +4069,7 @@ impl WishlistApp {
                                                                             ))
                                                                             .px(px(9.0))
                                                                             .py(px(4.0))
-                                                                            .rounded_sm()
+                                                                            
                                                                             .bg(rgb(STEAM_DANGER_BG))
                                                                             .hover(|s| {
                                                                                 s.bg(rgb(
@@ -2672,7 +4105,7 @@ impl WishlistApp {
                                                                             ))
                                                                             .px(px(9.0))
                                                                             .py(px(4.0))
-                                                                            .rounded_sm()
+                                                                            
                                                                             .bg(rgb(STEAM_GREEN_BTN))
                                                                             .hover(|s| {
                                                                                 s.bg(rgb(
@@ -2726,7 +4159,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .bg(rgb(STEAM_BLUE_BTN))
                                         .hover(|s| s.bg(rgb(STEAM_BLUE_BTN_HOVER)))
                                         .cursor_pointer()
@@ -2761,18 +4194,16 @@ impl WishlistApp {
             .child(
                 div()
                     .id("btn-lang-dropdown")
-                    .px(px(9.0))
+                    .px(px(8.0))
                     .py(px(5.0))
-                    .rounded_sm()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(5.0))
                     .bg(if is_open { rgb(0x263445) } else { rgb(STEAM_TOPBAR) })
                     .hover(|s| s.bg(rgb(0x263445)).text_color(rgb(STEAM_TEXT)))
                     .cursor_pointer()
                     .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(STEAM_TEXT_SEC))
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.open_menu = if this.open_menu == OpenMenu::Language {
@@ -2782,8 +4213,7 @@ impl WishlistApp {
                         };
                         cx.notify();
                     }))
-                    .child(format!("{} {}", current.flag(), current.short_code()))
-                    .child(div().text_color(rgb(STEAM_TEXT_MUTED)).child("▾")),
+                    .child(current.short_code()),
             )
             .when(is_open, |el| {
                 el.child(
@@ -2795,12 +4225,9 @@ impl WishlistApp {
                             .absolute()
                             .top(px(30.0))
                             .right_0()
-                            .w(px(220.0))
+                            .w(px(160.0))
                             .py(px(6.0))
-                            .rounded_sm()
                             .bg(rgb(0x232d3b))
-                            .border_1()
-                            .border_color(rgb(0x3d5c78))
                             .shadow_lg()
                             .flex()
                             .flex_col()
@@ -2823,6 +4250,107 @@ impl WishlistApp {
                                     }))
                                     .child(
                                         div()
+                                            .text_xs()
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if selected {
+                                                rgb(STEAM_TEXT)
+                                            } else {
+                                                rgb(STEAM_TEXT_SEC)
+                                            })
+                                            .child(opt.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if selected {
+                                                rgb(STEAM_BLUE)
+                                            } else {
+                                                rgb(STEAM_TEXT_MUTED)
+                                            })
+                                            .child(opt.short_code()),
+                                    )
+                            }))
+                            .with_animation(
+                                "lang-menu-anim",
+                                Animation::new(Duration::from_millis(130)),
+                                |el, delta| el.opacity(delta),
+                            ),
+                    )
+                    .with_priority(3),
+                )
+            })
+    }
+
+    fn render_currency_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.currency();
+        let is_open = self.open_menu == OpenMenu::Currency;
+
+        div()
+            .relative()
+            .child(
+                div()
+                    .id("btn-currency-dropdown")
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .bg(if is_open { rgb(0x263445) } else { rgb(STEAM_TOPBAR) })
+                    .hover(|s| s.bg(rgb(0x263445)).text_color(rgb(STEAM_TEXT)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(STEAM_TEXT_SEC))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.open_menu = if this.open_menu == OpenMenu::Currency {
+                            OpenMenu::None
+                        } else {
+                            OpenMenu::Currency
+                        };
+                        cx.notify();
+                    }))
+                    .child(format!("{} {}", current.flag(), current.code())),
+            )
+            .when(is_open, |el| {
+                el.child(
+                    deferred(
+                        div()
+                            .id("currency-dropdown-menu")
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .absolute()
+                            .top(px(30.0))
+                            .right_0()
+                            .w(px(210.0))
+                            .py(px(6.0))
+                            .bg(rgb(0x232d3b))
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .children(StoreCurrency::ALL.into_iter().enumerate().map(|(idx, opt)| {
+                                let selected = opt == current;
+                                div()
+                                    .id(SharedString::from(format!("curr-opt-{}", idx)))
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(if selected { rgb(0x2a475e) } else { rgb(0x232d3b) })
+                                    .hover(|s| s.bg(rgb(0x325673)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.set_currency(opt, cx);
+                                    }))
+                                    .child(
+                                        div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
@@ -2841,7 +4369,7 @@ impl WishlistApp {
                                                     } else {
                                                         rgb(STEAM_TEXT_SEC)
                                                     })
-                                                    .child(opt.country_label()),
+                                                    .child(opt.label()),
                                             ),
                                     )
                                     .child(
@@ -2852,11 +4380,11 @@ impl WishlistApp {
                                             } else {
                                                 rgb(STEAM_TEXT_MUTED)
                                             })
-                                            .child(opt.currency_code()),
+                                            .child(opt.code()),
                                     )
                             }))
                             .with_animation(
-                                "lang-menu-anim",
+                                "curr-menu-anim",
                                 Animation::new(Duration::from_millis(130)),
                                 |el, delta| el.opacity(delta),
                             ),
@@ -2903,19 +4431,13 @@ impl WishlistApp {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .rounded_sm()
+                    
                     .bg(if active_filter != FilterMode::All || is_open {
                         rgb(0x2a475e)
                     } else {
                         rgb(0x1f3145)
                     })
-                    .border_1()
-                    .border_color(if active_filter != FilterMode::All || is_open {
-                        rgb(STEAM_BLUE)
-                    } else {
-                        rgb(STEAM_BORDER)
-                    })
-                    .hover(|s| s.bg(rgb(0x2e4c66)).border_color(rgb(STEAM_BLUE)))
+                    .hover(|s| s.bg(rgb(0x2e4c66)))
                     .cursor_pointer()
                     .text_xs()
                     .on_click(cx.listener(|this, _ev, _w, cx| {
@@ -2929,22 +4451,12 @@ impl WishlistApp {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(match active_filter {
-                                FilterMode::Favorites | FilterMode::NewRecord => {
-                                    rgb(STEAM_STAR_GOLD)
-                                }
-                                FilterMode::HistoricalLow => rgb(STEAM_BLUE),
-                                FilterMode::OnSaleOnly
-                                | FilterMode::DeepDiscount50
-                                | FilterMode::ExcellentDiscount75 => rgb(STEAM_SALE_LIME),
-                                _ => rgb(STEAM_TEXT_SEC),
+                            .text_color(if active_filter != FilterMode::All {
+                                rgb(STEAM_TEXT)
+                            } else {
+                                rgb(STEAM_TEXT_SEC)
                             })
                             .child(active_filter.label(lang)),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(STEAM_BLUE))
-                            .child(if is_open { "▴" } else { "▾" }),
                     ),
             )
             .when(is_open, |el| {
@@ -2959,14 +4471,14 @@ impl WishlistApp {
                             .right_0()
                             .w(px(245.0))
                             .py(px(6.0))
-                            .rounded_sm()
+                            
                             .bg(rgb(0x232d3b))
                             .border_1()
                             .border_color(rgb(0x3d5c78))
                             .shadow_lg()
                             .flex()
                             .flex_col()
-                            .children(options.into_iter().enumerate().map(|(idx, (mode, count, accent))| {
+                            .children(options.into_iter().enumerate().map(|(idx, (mode, count, _accent))| {
                                 let selected = active_filter == mode;
                                 div()
                                     .id(SharedString::from(format!("filter-opt-{}", idx)))
@@ -3007,9 +4519,10 @@ impl WishlistApp {
                                                     } else {
                                                         FontWeight::NORMAL
                                                     })
-                                                    .text_color(match accent {
-                                                        Some(c) if count > 0 => rgb(c),
-                                                        _ => rgb(STEAM_TEXT_SEC),
+                                                    .text_color(if selected {
+                                                        rgb(STEAM_TEXT)
+                                                    } else {
+                                                        rgb(STEAM_TEXT_SEC)
                                                     })
                                                     .child(mode.label(lang)),
                                             ),
@@ -3018,7 +4531,7 @@ impl WishlistApp {
                                         div()
                                             .px(px(6.0))
                                             .py(px(1.0))
-                                            .rounded_sm()
+                                            
                                             .bg(rgb(STEAM_TOPBAR))
                                             .text_xs()
                                             .text_color(rgb(STEAM_TEXT_MUTED))
@@ -3067,19 +4580,13 @@ impl WishlistApp {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .rounded_sm()
+                    
                     .bg(if active_sort != SortMode::WishlistOrder || is_open {
                         rgb(0x2a475e)
                     } else {
                         rgb(0x1f3145)
                     })
-                    .border_1()
-                    .border_color(if active_sort != SortMode::WishlistOrder || is_open {
-                        rgb(STEAM_BLUE)
-                    } else {
-                        rgb(STEAM_BORDER)
-                    })
-                    .hover(|s| s.bg(rgb(0x2e4c66)).border_color(rgb(STEAM_BLUE)))
+                    .hover(|s| s.bg(rgb(0x2e4c66)))
                     .cursor_pointer()
                     .text_xs()
                     .on_click(cx.listener(|this, _ev, _w, cx| {
@@ -3096,11 +4603,6 @@ impl WishlistApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(STEAM_TEXT))
                             .child(active_sort.label(lang)),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(STEAM_BLUE))
-                            .child(if is_open { "▴" } else { "▾" }),
                     ),
             )
             .when(is_open, |el| {
@@ -3115,7 +4617,7 @@ impl WishlistApp {
                             .right_0()
                             .w(px(205.0))
                             .py(px(6.0))
-                            .rounded_sm()
+                            
                             .bg(rgb(0x232d3b))
                             .border_1()
                             .border_color(rgb(0x3d5c78))
@@ -3176,7 +4678,12 @@ impl WishlistApp {
             })
     }
 
-    fn render_auto_refresh_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Unified Refresh + Auto-refresh interval split button (`[ ATUALIZAR | 5m ]`).
+    fn render_refresh_split_button(
+        &self,
+        lbl_refresh: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let lang = self.lang();
         let is_open = self.open_menu == OpenMenu::AutoRefresh;
         let current = self.state.auto_refresh_minutes;
@@ -3213,26 +4720,49 @@ impl WishlistApp {
 
         div()
             .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(
+                div()
+                    .id("btn-refresh")
+                    .h(px(34.0))
+                    .px(px(13.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(STEAM_GREEN_BTN))
+                    .hover(|s| s.bg(rgb(STEAM_GREEN_BTN_HOVER)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xd2efa9))
+                    .on_click(cx.listener(Self::on_refresh_click))
+                    .child(lbl_refresh),
+            )
+            .child(div().w(px(1.0)).h(px(34.0)).bg(rgba(0x00000044)))
             .child(
                 div()
                     .id("btn-auto-refresh")
                     .h(px(34.0))
                     .px(px(10.0))
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .gap(px(5.0))
-                    .rounded_sm()
-                    .bg(if is_open { rgb(0x2a475e) } else { rgb(0x1f3145) })
-                    .border_1()
-                    .border_color(if is_open {
-                        rgb(STEAM_BLUE)
+                    .justify_center()
+                    .bg(if is_open {
+                        rgb(STEAM_BTN_SEC_HOVER)
                     } else {
-                        rgb(STEAM_BORDER)
+                        rgb(STEAM_BTN_SEC)
                     })
-                    .hover(|s| s.bg(rgb(0x2e4c66)).border_color(rgb(STEAM_BLUE)))
+                    .hover(|s| s.bg(rgb(STEAM_BTN_SEC_HOVER)))
                     .cursor_pointer()
                     .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if current > 0 {
+                        rgb(STEAM_TEXT)
+                    } else {
+                        rgb(STEAM_TEXT_MUTED)
+                    })
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.open_menu = if this.open_menu == OpenMenu::AutoRefresh {
                             OpenMenu::None
@@ -3241,22 +4771,7 @@ impl WishlistApp {
                         };
                         cx.notify();
                     }))
-                    .child(div().text_color(rgb(STEAM_TEXT_MUTED)).child("Auto:"))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if current > 0 {
-                                rgb(STEAM_BLUE)
-                            } else {
-                                rgb(STEAM_TEXT_MUTED)
-                            })
-                            .child(format_interval_short(current)),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(STEAM_BLUE))
-                            .child(if is_open { "▴" } else { "▾" }),
-                    ),
+                    .child(format_interval_short(current)),
             )
             .when(is_open, |el| {
                 el.child(
@@ -3270,7 +4785,7 @@ impl WishlistApp {
                             .right_0()
                             .w(px(170.0))
                             .py(px(6.0))
-                            .rounded_sm()
+                            
                             .bg(rgb(0x232d3b))
                             .border_1()
                             .border_color(rgb(0x3d5c78))
@@ -3332,44 +4847,14 @@ impl WishlistApp {
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang();
         let total = self.state.games.len();
-        let on_sale = self.state.on_sale_count();
-        let new_rec = self.state.new_record_count();
-        let hist_low = self.state.historical_low_count();
         let last_updated = self.state.formatted_last_updated();
         let has_steam = !self.state.steam_id.is_empty();
 
-        let summary_text = {
-            let mut parts = vec![match lang {
-                AppLanguage::PtBr => format!("{} jogos", total),
-                AppLanguage::EsEs => format!("{} juegos", total),
-                AppLanguage::JaJp => format!("{}件", total),
-                _ => format!("{} games", total),
-            }];
-            if on_sale > 0 {
-                parts.push(match lang {
-                    AppLanguage::PtBr => format!("{} em promoção", on_sale),
-                    AppLanguage::EsEs => format!("{} en oferta", on_sale),
-                    AppLanguage::JaJp => format!("セール中 {}", on_sale),
-                    _ => format!("{} on sale", on_sale),
-                });
-            }
-            if hist_low > 0 {
-                parts.push(match lang {
-                    AppLanguage::PtBr => format!("{} melhor preço", hist_low),
-                    AppLanguage::EsEs => format!("{} mejor precio", hist_low),
-                    AppLanguage::JaJp => format!("最安値 {}", hist_low),
-                    _ => format!("{} best price", hist_low),
-                });
-            }
-            if new_rec > 0 {
-                parts.push(match lang {
-                    AppLanguage::PtBr => format!("{} novo recorde", new_rec),
-                    AppLanguage::EsEs => format!("{} nuevo récord", new_rec),
-                    AppLanguage::JaJp => format!("最安値更新 {}", new_rec),
-                    _ => format!("{} new record", new_rec),
-                });
-            }
-            parts.join("  ·  ")
+        let summary_text = match lang {
+            AppLanguage::PtBr => format!("{} jogos", total),
+            AppLanguage::EsEs => format!("{} juegos", total),
+            AppLanguage::JaJp => format!("{}件", total),
+            _ => format!("{} games", total),
         };
 
         let (
@@ -3454,10 +4939,18 @@ impl WishlistApp {
                             .gap(px(12.0))
                             .child(
                                 div()
+                                    .id("brand-logo-home")
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        if this.active_page != ActivePage::Waitlist {
+                                            this.active_page = ActivePage::Waitlist;
+                                            cx.notify();
+                                        }
+                                    }))
                                     .child(
                                         div()
                                             .relative()
@@ -3505,16 +4998,15 @@ impl WishlistApp {
                             .items_center()
                             .gap(px(4.0))
                             .child(self.render_language_dropdown(cx))
+                            .child(self.render_currency_dropdown(cx))
                             .child(div().w(px(1.0)).h(px(12.0)).bg(rgb(0x2a3748)))
                             .child(if self.is_linking_steam || self.is_profile_loading {
                                 div()
                                     .id("btn-open-steam-import")
                                     .h(px(30.0))
                                     .px(px(8.0))
-                                    .rounded_sm()
+                                    
                                     .bg(rgb(0x1f2d3d))
-                                    .border_1()
-                                    .border_color(rgb(0x2c445c))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -3551,17 +5043,13 @@ impl WishlistApp {
                                     .h(px(30.0))
                                     .pl(px(4.0))
                                     .pr(px(9.0))
-                                    .rounded_sm()
+                                    
                                     .bg(rgb(0x1f2d3d))
-                                    .border_1()
-                                    .border_color(rgb(0x2c445c))
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .hover(|s| {
-                                        s.bg(rgb(0x283c52)).border_color(rgb(STEAM_BLUE))
-                                    })
+                                    .hover(|s| s.bg(rgb(0x283c52)))
                                     .cursor_pointer()
                                     .on_click(cx.listener(Self::on_open_steam_modal))
                                     .child(
@@ -3574,7 +5062,7 @@ impl WishlistApp {
                                                 div()
                                                     .w(px(22.0))
                                                     .h(px(22.0))
-                                                    .rounded_sm()
+                                                    
                                                     .overflow_hidden()
                                                     .border_1()
                                                     .border_color(rgb(0x57cbde))
@@ -3589,7 +5077,7 @@ impl WishlistApp {
                                                 div()
                                                     .w(px(22.0))
                                                     .h(px(22.0))
-                                                    .rounded_sm()
+                                                    
                                                     .bg(rgb(0x2a475e))
                                                     .border_1()
                                                     .border_color(rgb(0x57cbde))
@@ -3638,14 +5126,10 @@ impl WishlistApp {
                                     .id("btn-open-steam-import")
                                     .h(px(30.0))
                                     .px(px(11.0))
-                                    .rounded_sm()
+                                    
                                     .bg(rgba(0x1a9fff1f))
-                                    .border_1()
-                                    .border_color(rgb(0x2d5e85))
                                     .hover(|s| {
-                                        s.bg(rgba(0x1a9fff38))
-                                            .border_color(rgb(STEAM_BLUE))
-                                            .text_color(rgb(STEAM_TEXT))
+                                        s.bg(rgba(0x1a9fff38)).text_color(rgb(STEAM_TEXT))
                                     })
                                     .cursor_pointer()
                                     .flex()
@@ -3660,65 +5144,117 @@ impl WishlistApp {
                                     .into_any_element()
                             })
                             .child(div().w(px(1.0)).h(px(12.0)).bg(rgb(0x2a3748)))
-                            .child(
+                            .child({
+                                let cart_count = self.planned_appids.len();
+                                let cart_active = self.active_page == ActivePage::Cart;
+                                let badge_label = if cart_count > 99 {
+                                    "99+".to_string()
+                                } else {
+                                    cart_count.to_string()
+                                };
                                 div()
-                                    .id("btn-import")
+                                    .id("btn-toggle-cart-page")
+                                    .relative()
                                     .w(px(28.0))
                                     .h(px(28.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_sm()
-                                    .hover(|s| s.bg(rgb(0x263445)).text_color(rgb(STEAM_TEXT)))
+                                    .bg(if cart_active {
+                                        rgb(0x263445)
+                                    } else {
+                                        rgb(STEAM_TOPBAR)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x263445)))
                                     .cursor_pointer()
-                                    .text_color(rgb(STEAM_TEXT_SEC))
-                                    .on_click(cx.listener(Self::on_import_click))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.open_menu = OpenMenu::None;
+                                        this.active_page = if this.active_page == ActivePage::Cart {
+                                            ActivePage::Waitlist
+                                        } else {
+                                            ActivePage::Cart
+                                        };
+                                        cx.notify();
+                                    }))
                                     .child(
                                         svg()
-                                            .path("icons/import.svg")
+                                            .path("icons/cart.svg")
                                             .size(px(15.0))
-                                            .text_color(rgb(STEAM_TEXT_SEC)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-export")
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .hover(|s| s.bg(rgb(0x263445)).text_color(rgb(STEAM_TEXT)))
-                                    .cursor_pointer()
-                                    .text_color(rgb(STEAM_TEXT_SEC))
-                                    .on_click(cx.listener(Self::on_export_click))
-                                    .child(
-                                        svg()
-                                            .path("icons/export.svg")
-                                            .size(px(15.0))
-                                            .text_color(rgb(STEAM_TEXT_SEC)),
-                                    ),
-                            )
+                                            .text_color(if cart_active {
+                                                rgb(STEAM_SALE_LIME)
+                                            } else {
+                                                rgb(STEAM_TEXT_SEC)
+                                            }),
+                                    )
+                                    .when(cart_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(-2.0))
+                                                .right(px(-3.0))
+                                                .min_w(px(14.0))
+                                                .h(px(14.0))
+                                                .px(px(3.0))
+                                                .rounded_full()
+                                                .bg(rgb(STEAM_SALE_LIME))
+                                                .border_1()
+                                                .border_color(rgb(STEAM_TOPBAR))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0x0f171e))
+                                                .child(badge_label),
+                                        )
+                                    })
+                            })
                             .child(
                                 div()
                                     .id("btn-open-settings")
+                                    .relative()
                                     .w(px(28.0))
                                     .h(px(28.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_sm()
+                                    .bg(if self.active_page == ActivePage::Settings {
+                                        rgb(0x263445)
+                                    } else {
+                                        rgb(STEAM_TOPBAR)
+                                    })
                                     .hover(|s| s.bg(rgb(0x263445)).text_color(rgb(STEAM_TEXT)))
                                     .cursor_pointer()
-                                    .text_color(rgb(STEAM_TEXT_SEC))
+                                    .text_color(if self.active_page == ActivePage::Settings {
+                                        rgb(STEAM_BLUE)
+                                    } else {
+                                        rgb(STEAM_TEXT_SEC)
+                                    })
                                     .on_click(cx.listener(Self::on_open_settings_modal))
                                     .child(
                                         svg()
                                             .path("icons/settings.svg")
                                             .size(px(15.0))
-                                            .text_color(rgb(STEAM_TEXT_SEC)),
-                                    ),
+                                            .text_color(if self.active_page == ActivePage::Settings {
+                                                rgb(STEAM_BLUE)
+                                            } else {
+                                                rgb(STEAM_TEXT_SEC)
+                                            }),
+                                    )
+                                    .when(self.available_update.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(3.0))
+                                                .right(px(3.0))
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded_full()
+                                                .bg(rgb(STEAM_SALE_LIME))
+                                                .border_1()
+                                                .border_color(rgb(STEAM_TOPBAR)),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -3728,7 +5264,7 @@ impl WishlistApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_sm()
+                                    
                                     .hover(|s| s.bg(rgb(0x263445)).text_color(rgb(STEAM_TEXT)))
                                     .cursor_pointer()
                                     .text_xs()
@@ -3739,17 +5275,18 @@ impl WishlistApp {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .px(px(22.0))
-                    .pt(px(14.0))
-                    .pb(px(10.0))
-                    .bg(rgb(STEAM_BG))
-                    .border_b_1()
-                    .border_color(rgb(0x233547))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
+            .when(self.active_page == ActivePage::Waitlist, |header| {
+                header.child(
+                    div()
+                        .px(px(22.0))
+                        .pt(px(14.0))
+                        .pb(px(10.0))
+                        .bg(rgb(STEAM_BG))
+                        .border_b_1()
+                        .border_color(rgb(0x233547))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
                     .child(
                         div()
                             .flex()
@@ -3757,6 +5294,7 @@ impl WishlistApp {
                             .items_center()
                             .gap(px(8.0))
                             .child(self.render_list_filter_box(window, cx))
+                            .child(self.render_budget_box(window, cx))
                             .child(
                                 div()
                                     .id("btn-open-add-game")
@@ -3765,7 +5303,7 @@ impl WishlistApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_sm()
+                                    
                                     .bg(rgb(STEAM_BLUE_BTN))
                                     .hover(|s| s.bg(rgb(STEAM_BLUE_BTN_HOVER)))
                                     .cursor_pointer()
@@ -3777,25 +5315,7 @@ impl WishlistApp {
                             )
                             .child(self.render_filter_dropdown(cx))
                             .child(self.render_sort_dropdown(cx))
-                            .child(self.render_auto_refresh_dropdown(cx))
-                            .child(
-                                div()
-                                    .id("btn-refresh")
-                                    .h(px(34.0))
-                                    .px(px(14.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .bg(rgb(STEAM_GREEN_BTN))
-                                    .hover(|s| s.bg(rgb(STEAM_GREEN_BTN_HOVER)))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xd2efa9))
-                                    .on_click(cx.listener(Self::on_refresh_click))
-                                    .child(lbl_refresh),
-                            )
+                            .child(self.render_refresh_split_button(lbl_refresh, cx))
                             .when(self.is_syncing, |el| {
                                 el.child(
                                     div()
@@ -3805,7 +5325,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .bg(rgb(STEAM_DANGER_BG))
                                         .border_1()
                                         .border_color(rgb(STEAM_DANGER_BORDER))
@@ -3845,7 +5365,7 @@ impl WishlistApp {
                                                 .id("btn-reset-filter")
                                                 .px(px(7.0))
                                                 .py(px(1.0))
-                                                .rounded_sm()
+                                                
                                                 .bg(rgba(0x66c0f41f))
                                                 .hover(|s| s.bg(rgba(0x66c0f438)))
                                                 .cursor_pointer()
@@ -3896,7 +5416,7 @@ impl WishlistApp {
                                 .w_full()
                                 .px(px(12.0))
                                 .py(px(9.0))
-                                .rounded_sm()
+                                
                                 .bg(rgb(STEAM_SUBHEADER))
                                 .border_1()
                                 .border_color(rgb(0x28435c))
@@ -4027,7 +5547,7 @@ impl WishlistApp {
                                 .w_full()
                                 .px(px(12.0))
                                 .py(px(8.0))
-                                .rounded_sm()
+                                
                                 .bg(rgba(0xf5c51814))
                                 .border_1()
                                 .border_l(px(3.0))
@@ -4069,7 +5589,7 @@ impl WishlistApp {
                                         .w(px(20.0))
                                         .h(px(20.0))
                                         .flex_shrink_0()
-                                        .rounded_sm()
+                                        
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -4092,7 +5612,7 @@ impl WishlistApp {
                                 .w_full()
                                 .px(px(12.0))
                                 .py(px(8.0))
-                                .rounded_sm()
+                                
                                 .bg(rgb(STEAM_DANGER_BG))
                                 .border_1()
                                 .border_l(px(3.0))
@@ -4117,7 +5637,7 @@ impl WishlistApp {
                                         .w(px(20.0))
                                         .h(px(20.0))
                                         .flex_shrink_0()
-                                        .rounded_sm()
+                                        
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -4133,7 +5653,8 @@ impl WishlistApp {
                                 ),
                         )
                     }),
-            )
+                )
+            })
     }
 
     /// First-run Welcome & Quick Guide Modal (also reopenable via the `?` button in header).
@@ -4148,10 +5669,7 @@ impl WishlistApp {
             new_rec_desc,
             best_tag,
             best_desc,
-            good_tag,
-            good_desc,
-            excellent_tag,
-            excellent_desc,
+            sale_tag,
             sale_desc,
             manual_tag,
             manual_desc,
@@ -4160,6 +5678,8 @@ impl WishlistApp {
             tip_sync_desc,
             tip_manual_title,
             tip_manual_desc,
+            tip_plan_title,
+            tip_plan_desc,
             tip_fav_title,
             tip_fav_desc,
             tip_click_title,
@@ -4169,105 +5689,101 @@ impl WishlistApp {
             AppLanguage::PtBr => (
                 "BEM-VINDO AO WAITLIST",
                 "Guia rápido para aproveitar ao máximo suas promoções da Steam.",
-                "CORES, TAGS E NÍVEIS DE DESCONTO",
+                "CORES E TAGS DOS CARDS",
                 "NOVO RECORDE",
-                "Borda dourada: oportunidade imperdível! O desconto atual superou o menor preço histórico ou renovou o recorde nesta promoção.",
+                "Destaque dourado: oportunidade imperdível! O desconto atual superou o menor preço histórico ou renovou o recorde nesta promoção.",
                 "MELHOR PREÇO",
-                "Borda azul: o jogo igualou o menor preço histórico que já tinha acontecido antes.",
-                "BOM",
-                "50% de desconto ou mais",
-                "EXCELENTE",
-                "75% de desconto ou mais",
-                "Borda verde: promoção comum na Steam (compare com o RECORDE).",
+                "Destaque azul: o jogo igualou o menor preço histórico que já tinha acontecido antes.",
+                "EM PROMOÇÃO",
+                "Destaque verde: promoção comum na Steam — compare com o RECORDE para saber se vale esperar.",
                 "FORA DA WISHLIST",
                 "Jogo adicionado manualmente fora da sua lista da Steam. Se você adicioná-lo na Steam depois, ele entra automaticamente na sincronização.",
                 "RECURSOS PRINCIPAIS",
                 "Sincronizar lista de desejos da Steam",
                 "Conecte sua conta pelo login oficial da Steam ou SteamID64 para sincronizar toda a sua wishlist automaticamente em segundo plano.",
                 "Adicionar jogos manualmente (+ ADICIONAR JOGO)",
-                "Clique em \"+ ADICIONAR JOGO\" na barra superior para pesquisar qualquer jogo direto na loja da Steam e acompanhar o preço dele sem precisar colocar na sua wishlist.",
+                "Clique em \"+ ADICIONAR JOGO\" na barra superior para pesquisar qualquer jogo direto na loja da Steam e acompanhar o preço dele.",
+                "Orçamento e Carrinho de Compras",
+                "Use o campo \"Até R$...\" para filtrar o que cabe no seu saldo e clique no carrinho dos cards para somar o total e a economia antes de comprar.",
                 "Favoritos (★)",
                 "Marque com estrela os jogos que você mais quer para filtrar rapidamente ou receber notificações exclusivas deles.",
                 "Clique no card",
-                "Abre a página do jogo direto no cliente da Steam (ou no navegador, ajustável em Configurações).",
+                "Abre o painel de detalhes com gráfico de histórico de preços, veredito de compra, lojas oficiais mais baratas e atalho para a Steam.",
                 "Entendi, começar",
             ),
             AppLanguage::EsEs => (
                 "BIENVENIDO A WAITLIST",
                 "Guía rápida para aprovechar al máximo las ofertas de Steam.",
-                "COLORES, ETIQUETAS Y NIVELES DE DESCUENTO",
+                "COLORES Y ETIQUETAS",
                 "NUEVO RÉCORD",
                 "Borde dorado: ¡oportunidad imperdible! El descuento actual superó el mínimo histórico o marcó un nuevo récord en esta oferta.",
                 "MEJOR PRECIO",
                 "Borde azul: el juego igualó su precio mínimo histórico anterior.",
-                "BUENO",
-                "50% de descuento o más",
-                "EXCELENTE",
-                "75% de descuento o más",
-                "Borde verde: oferta normal en Steam (compáralo con el RÉCORD).",
+                "EN OFERTA",
+                "Borde verde: oferta normal en Steam — compárala con el RÉCORD para decidir si esperar.",
                 "FUERA DE WISHLIST",
                 "Juego añadido manualmente fuera de tu lista de Steam. Si luego lo añades en Steam, pasará a sincronizarse automáticamente.",
                 "FUNCIONES PRINCIPALES",
                 "Sincronizar lista de deseados de Steam",
                 "Conecta tu cuenta con el inicio oficial de Steam o SteamID64 para sincronizar toda tu lista automáticamente en segundo plano.",
                 "Añadir juegos manualmente (+ AÑADIR JUEGO)",
-                "Pulsa \"+ AÑADIR JUEGO\" en la barra superior para buscar cualquier juego directo en Steam y seguir su precio sin añadirlo a tu wishlist.",
+                "Pulsa \"+ AÑADIR JUEGO\" en la barra superior para buscar cualquier juego directo en Steam y seguir su precio.",
+                "Presupuesto y Carrito de Compras",
+                "Usa el campo \"Hasta...\" para filtrar por tu presupuesto y pulsa el carrito en las tarjetas para calcular el total y el ahorro.",
                 "Favoritos (★)",
                 "Marca con estrella tus juegos prioritarios para filtrarlos rápido o recibir notificaciones solo de ellos.",
                 "Clic en la tarjeta",
-                "Abre la página del juego directamente en el cliente de Steam (o en el navegador, configurable en Ajustes).",
+                "Abre los detalles del juego con gráfico de precios, veredicto de compra, tiendas oficiales más baratas y acceso a Steam.",
                 "Entendido, empezar",
             ),
             AppLanguage::JaJp => (
                 "WAITLIST へようこそ",
                 "Steamのセールを最大限に活用するためのクイックガイドです。",
-                "カードの色・タグ・割引レベル",
+                "カードの色とタグ",
                 "最安値更新",
-                "ゴールド枠：見逃せないチャンス！過去最安値を更新した新しい記録です。",
+                "ゴールド：見逃せないチャンス！過去最安値を更新した新しい記録です。",
                 "最安値",
-                "ブルー枠：過去に記録された最安値と同額になっています。",
-                "お得",
-                "50%オフ以上",
-                "超お得",
-                "75%オフ以上",
-                "グリーン枠：通常のセール中です（最安値記録と比較できます）。",
+                "ブルー：過去に記録された最安値と同額になっています。",
+                "セール中",
+                "グリーン：通常のセール中です（最安値記録と比較できます）。",
                 "リスト外",
                 "Steamウィッシュリスト外から手動で追加されたゲームです。後でSteamに追加すると自動で同期対象になります。",
                 "主な機能",
                 "Steamウィッシュリスト同期",
                 "公式SteamログインまたはSteamID64で接続すると、バックグラウンドで自動同期されます。",
                 "手動でゲームを追加 (+ ゲーム追加)",
-                "上部の「+ ゲーム追加」からSteamストアを直接検索し、ウィッシュリストに入れずに価格を追跡できます。",
+                "上部の「+ ゲーム追加」からSteamストアを直接検索して価格を追跡できます。",
+                "予算フィルター＆購入カート",
+                "上限金額で絞り込み、カードのカートボタンで合計金額と割引額をまとめて計算できます。",
                 "お気に入り (★)",
                 "気になるゲームに星を付けて絞り込みや専用通知を受け取れます。",
                 "カードをクリック",
-                "Steamクライアント（または設定でブラウザ）でゲームページを直接開きます。",
+                "価格履歴グラフ、買い時判定、より安い公式ストア比較、Steamへのリンクを含む詳細モーダルを開きます。",
                 "はじめる",
             ),
             _ => (
                 "WELCOME TO WAITLIST",
                 "A quick guide to spotting the best deals across your Steam wishlist.",
-                "CARD COLORS, TAGS & DISCOUNT TIERS",
+                "CARD COLORS & TAGS",
                 "NEW RECORD",
-                "Gold border: unmissable deal! The current discount beat the previous all-time low or set a brand-new record in this sale.",
+                "Gold highlight: unmissable deal! The current discount beat the previous all-time low or set a brand-new record in this sale.",
                 "BEST PRICE",
-                "Blue border: the game matched its previously recorded all-time lowest price.",
-                "GOOD",
-                "50% off or more",
-                "EXCELLENT",
-                "75% off or more",
-                "Green border: regular Steam sale (compare with ALL-TIME LOW).",
+                "Blue highlight: the game matched its previously recorded all-time lowest price.",
+                "ON SALE",
+                "Green highlight: regular Steam sale — compare with ALL-TIME LOW to decide whether to buy or wait.",
                 "NOT ON WISHLIST",
                 "Game added manually outside your Steam wishlist. If you later add it on Steam, it automatically merges into your synced list.",
                 "KEY FEATURES",
                 "Sync Steam Wishlist",
                 "Sign in with Steam or paste your SteamID64 to keep your entire wishlist synced automatically in the background.",
                 "Add games manually (+ ADD GAME)",
-                "Click \"+ ADD GAME\" in the top toolbar to search directly on the Steam Store and track any game without adding it to your Steam wishlist.",
+                "Click \"+ ADD GAME\" in the top toolbar to search directly on the Steam Store and track any game.",
+                "Budget Filter & Shopping Cart",
+                "Type a max budget in the toolbar to see what fits your wallet, and click the cart icon on cards to total your cost and savings.",
                 "Favorites (★)",
                 "Star your top-priority games to filter them quickly or get notifications exclusively for them.",
                 "Click any card",
-                "Opens the game page directly in the Steam client (or your browser, configurable in Settings).",
+                "Opens the game details popup with a price history chart, purchase verdict, cheaper official stores, and a Steam shortcut.",
                 "Got it, let's start",
             ),
         };
@@ -4275,6 +5791,7 @@ impl WishlistApp {
         let tips = [
             (tip_sync_title, tip_sync_desc),
             (tip_manual_title, tip_manual_desc),
+            (tip_plan_title, tip_plan_desc),
             (tip_fav_title, tip_fav_desc),
             (tip_click_title, tip_click_desc),
         ];
@@ -4297,10 +5814,8 @@ impl WishlistApp {
                         .max_h(relative(0.88))
                         .flex()
                         .flex_col()
-                        .rounded_sm()
+                        
                         .bg(rgb(STEAM_BG))
-                        .border_1()
-                        .border_color(rgb(STEAM_BORDER))
                         .shadow_lg()
                         .overflow_hidden()
                         .on_click(|_ev, _w, cx| cx.stop_propagation())
@@ -4377,7 +5892,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .hover(|s| {
                                             s.bg(rgb(STEAM_BTN_SEC_HOVER))
                                                 .text_color(rgb(STEAM_TEXT))
@@ -4419,7 +5934,7 @@ impl WishlistApp {
                                                 .w_full()
                                                 .min_w_0()
                                                 .p(px(10.0))
-                                                .rounded_sm()
+                                                
                                                 .bg(rgb(0x212420))
                                                 .border_1()
                                                 .border_l(px(3.0))
@@ -4435,7 +5950,7 @@ impl WishlistApp {
                                                             div()
                                                                 .px(px(7.0))
                                                                 .py(px(1.0))
-                                                                .rounded_sm()
+                                                                
                                                                 .bg(rgb(STEAM_STAR_GOLD))
                                                                 .flex()
                                                                 .flex_row()
@@ -4468,7 +5983,7 @@ impl WishlistApp {
                                                 .w_full()
                                                 .min_w_0()
                                                 .p(px(10.0))
-                                                .rounded_sm()
+                                                
                                                 .bg(rgb(0x13293d))
                                                 .border_1()
                                                 .border_l(px(3.0))
@@ -4484,7 +5999,7 @@ impl WishlistApp {
                                                             div()
                                                                 .px(px(7.0))
                                                                 .py(px(1.0))
-                                                                .rounded_sm()
+                                                                
                                                                 .bg(rgb(STEAM_BLUE_BTN))
                                                                 .flex()
                                                                 .flex_row()
@@ -4511,66 +6026,34 @@ impl WishlistApp {
                                                         .child(best_desc),
                                                 ),
                                         )
-                                        // 3. Regular Sale + Good (50%+) & Excellent (75%+) Tiers
+                                        // 3. Regular Sale (Steam Green)
                                         .child(
                                             div()
                                                 .w_full()
                                                 .min_w_0()
                                                 .p(px(10.0))
-                                                .rounded_sm()
+                                                
                                                 .bg(rgb(STEAM_SUBHEADER))
                                                 .border_1()
                                                 .border_l(px(3.0))
                                                 .border_color(rgb(STEAM_SALE_BADGE_BG))
                                                 .flex()
                                                 .flex_col()
-                                                .gap(px(6.0))
+                                                .gap(px(5.0))
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .flex_row()
-                                                        .items_center()
-                                                        .gap(px(8.0))
                                                         .child(
                                                             div()
                                                                 .px(px(7.0))
                                                                 .py(px(1.0))
-                                                                .rounded_sm()
+                                                                
                                                                 .bg(rgb(STEAM_SALE_BADGE_BG))
                                                                 .text_xs()
                                                                 .font_weight(FontWeight::BOLD)
                                                                 .text_color(rgb(STEAM_SALE_LIME))
-                                                                .child(good_tag),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(rgb(STEAM_TEXT))
-                                                                .child(good_desc),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(8.0))
-                                                        .child(
-                                                            div()
-                                                                .px(px(7.0))
-                                                                .py(px(1.0))
-                                                                .rounded_sm()
-                                                                .bg(rgb(STEAM_SALE_BADGE_BG))
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(rgb(STEAM_SALE_LIME))
-                                                                .child(excellent_tag),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(rgb(STEAM_TEXT))
-                                                                .child(excellent_desc),
+                                                                .child(sale_tag),
                                                         ),
                                                 )
                                                 .child(
@@ -4578,7 +6061,7 @@ impl WishlistApp {
                                                         .w_full()
                                                         .min_w_0()
                                                         .text_xs()
-                                                        .text_color(rgb(STEAM_TEXT_MUTED))
+                                                        .text_color(rgb(STEAM_TEXT_SEC))
                                                         .child(sale_desc),
                                                 ),
                                         )
@@ -4588,7 +6071,7 @@ impl WishlistApp {
                                                 .w_full()
                                                 .min_w_0()
                                                 .p(px(10.0))
-                                                .rounded_sm()
+                                                
                                                 .bg(rgb(STEAM_SUBHEADER))
                                                 .border_1()
                                                 .border_color(rgb(0x233547))
@@ -4603,7 +6086,7 @@ impl WishlistApp {
                                                             div()
                                                                 .px(px(7.0))
                                                                 .py(px(1.0))
-                                                                .rounded_sm()
+                                                                
                                                                 .bg(rgb(0x1f2d3d))
                                                                 .border_1()
                                                                 .border_color(rgb(0x364f66))
@@ -4642,7 +6125,7 @@ impl WishlistApp {
                                                 .w_full()
                                                 .min_w_0()
                                                 .p(px(10.0))
-                                                .rounded_sm()
+                                                
                                                 .bg(rgb(STEAM_SUBHEADER))
                                                 .border_1()
                                                 .border_color(rgb(0x233547))
@@ -4688,7 +6171,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .bg(rgb(STEAM_BLUE_BTN))
                                         .hover(|s| s.bg(rgb(STEAM_BLUE_BTN_HOVER)))
                                         .cursor_pointer()
@@ -4714,14 +6197,348 @@ impl WishlistApp {
         .with_priority(10)
     }
 
-    /// Settings Modal: Price Notifications & Launch at Login
-    fn render_settings_modal(&self, _window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Update Available Popup Modal (shown automatically on new GitHub Release or manual check).
+    /// Dismissing keeps the update saved inside Settings with an "Update now" button.
+    fn render_update_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
+        let upd = self.available_update.clone();
+        let new_ver = upd
+            .as_ref()
+            .map(|u| u.version.clone())
+            .unwrap_or_default();
+        let release_notes = upd.as_ref().and_then(|u| u.notes.clone());
+
+        let (title, body, notes_hdr, later_hint, btn_later, btn_update) = match lang {
+            AppLanguage::PtBr => (
+                "NOVA ATUALIZAÇÃO DISPONÍVEL",
+                format!(
+                    "Uma nova versão do Waitlist (v{}) está disponível. Deseja atualizar agora?",
+                    new_ver
+                ),
+                "NOVIDADES DESTA VERSÃO",
+                "Se preferir atualizar depois, o botão \"Atualizar agora\" ficará salvo em Configurações.",
+                "Depois",
+                "Atualizar agora ↗",
+            ),
+            AppLanguage::EsEs => (
+                "NUEVA ACTUALIZACIÓN DISPONIBLE",
+                format!(
+                    "Hay una nueva versión de Waitlist (v{}) disponible. ¿Quieres actualizar ahora?",
+                    new_ver
+                ),
+                "NOVEDADES",
+                "Si prefieres actualizar después, el botón \"Actualizar ahora\" quedará guardado en Ajustes.",
+                "Más tarde",
+                "Actualizar ahora ↗",
+            ),
+            AppLanguage::JaJp => (
+                "新しいアップデートがあります",
+                format!(
+                    "Waitlist の最新バージョン（v{}）が利用可能です。今すぐ更新しますか？",
+                    new_ver
+                ),
+                "リリースノート",
+                "後で更新する場合も、設定画面からいつでも「今すぐ更新」できます。",
+                "あとで",
+                "今すぐ更新 ↗",
+            ),
+            _ => (
+                "UPDATE AVAILABLE",
+                format!(
+                    "A new version of Waitlist (v{}) is available. Would you like to update now?",
+                    new_ver
+                ),
+                "WHAT'S NEW",
+                "If you choose later, the \"Update now\" button will stay available in Settings.",
+                "Later",
+                "Update now ↗",
+            ),
+        };
+
+        deferred(
+            div()
+                .id("update-modal-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x0a0d12cc))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(Self::on_dismiss_update_modal))
+                .child(
+                    div()
+                        .id("update-modal-dialog")
+                        .w(px(480.0))
+                        .max_h(relative(0.85))
+                        .flex()
+                        .flex_col()
+                        
+                        .bg(rgb(STEAM_BG))
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_click(|_ev, _w, cx| cx.stop_propagation())
+                        .child(div().w_full().h(px(3.0)).flex_shrink_0().bg(rgb(STEAM_SALE_LIME)))
+                        // Header
+                        .child(
+                            div()
+                                .px(px(20.0))
+                                .py(px(14.0))
+                                .flex_shrink_0()
+                                .bg(rgb(STEAM_TOPBAR))
+                                .border_b_1()
+                                .border_color(rgb(0x232f3e))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(STEAM_TEXT))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-close-update-modal")
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        
+                                        .hover(|s| {
+                                            s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                                .text_color(rgb(STEAM_TEXT))
+                                        })
+                                        .cursor_pointer()
+                                        .text_sm()
+                                        .text_color(rgb(STEAM_TEXT_MUTED))
+                                        .on_click(cx.listener(Self::on_dismiss_update_modal))
+                                        .child("×"),
+                                ),
+                        )
+                        // Scrollable Body
+                        .child(
+                            div()
+                                .id("update-modal-body-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p(px(20.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.0))
+                                // Version transition badges
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                
+                                                .bg(rgb(STEAM_SUBHEADER))
+                                                .border_1()
+                                                .border_color(rgb(0x2c445c))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                .child(format!("v{}", api::APP_VERSION)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                .child("→"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                
+                                                .bg(rgb(STEAM_SALE_BADGE_BG))
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(STEAM_SALE_LIME))
+                                                .child(format!("v{}", new_ver)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(STEAM_TEXT))
+                                        .child(body),
+                                )
+                                .when_some(release_notes, |el, notes| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .p(px(12.0))
+                                            
+                                            .bg(rgb(STEAM_SUBHEADER))
+                                            .border_1()
+                                            .border_color(rgb(0x233547))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(STEAM_BLUE))
+                                                    .child(notes_hdr),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(rgb(STEAM_TEXT_SEC))
+                                                    .child(notes),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(STEAM_TEXT_MUTED))
+                                        .child(later_hint),
+                                ),
+                        )
+                        // Footer
+                        .child(
+                            div()
+                                .px(px(20.0))
+                                .py(px(14.0))
+                                .flex_shrink_0()
+                                .bg(rgb(STEAM_SUBHEADER))
+                                .border_t_1()
+                                .border_color(rgb(0x232f3e))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .id("btn-update-later")
+                                        .h(px(34.0))
+                                        .px(px(16.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        
+                                        .bg(rgb(STEAM_BTN_SEC))
+                                        .hover(|s| {
+                                            s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                                .text_color(rgb(STEAM_TEXT))
+                                        })
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(STEAM_TEXT_SEC))
+                                        .on_click(cx.listener(Self::on_dismiss_update_modal))
+                                        .child(btn_later),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-update-now-modal")
+                                        .h(px(34.0))
+                                        .px(px(18.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        
+                                        .bg(rgb(STEAM_GREEN_BTN))
+                                        .hover(|s| s.bg(rgb(STEAM_GREEN_BTN_HOVER)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xe8f9c8))
+                                        .on_click(cx.listener(Self::on_install_update_click))
+                                        .child(btn_update),
+                                ),
+                        )
+                        .with_animation(
+                            "update-modal-enter",
+                            Animation::new(Duration::from_millis(160)),
+                            |el, delta| el.opacity(delta),
+                        ),
+                )
+                .with_animation(
+                    "update-backdrop-enter",
+                    Animation::new(Duration::from_millis(140)),
+                    |el, delta| el.opacity(delta),
+                ),
+        )
+        .with_priority(11)
+    }
+
+    /// Settings Page (dedicated in-app screen, replacing the old modal)
+    fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang();
         let notif = self.state.notification_mode;
         let notif_enabled = notif != NotificationMode::Off;
         let open_in = self.state.open_links_in;
         let autostart = self.state.launch_at_login;
         let hide_dock = self.state.hide_dock_icon_on_close;
+        let auto_updates = self.state.auto_check_updates;
+        let is_checking_upd = self.is_checking_updates;
+        let avail_upd = self.available_update.clone();
+        let upd_feedback = self.update_check_feedback.clone();
+
+        let (
+            sec_updates,
+            auto_upd_lbl,
+            auto_upd_sub,
+            btn_check_upd,
+            checking_upd_lbl,
+            new_ver_lbl,
+            btn_update_now,
+        ) = match lang {
+            AppLanguage::PtBr => (
+                "ATUALIZAÇÕES",
+                "Buscar atualizações automaticamente",
+                "Verifica novas versões do Waitlist ao iniciar o aplicativo.",
+                "Buscar atualizações",
+                "Verificando...",
+                "Nova atualização disponível",
+                "Atualizar agora ↗",
+            ),
+            AppLanguage::EsEs => (
+                "ACTUALIZACIONES",
+                "Buscar actualizaciones automáticamente",
+                "Comprueba nuevas versiones de Waitlist al iniciar la aplicación.",
+                "Buscar actualizaciones",
+                "Comprobando...",
+                "Nueva actualización disponible",
+                "Actualizar ahora ↗",
+            ),
+            AppLanguage::JaJp => (
+                "アップデート",
+                "アップデートを自動確認",
+                "アプリ起動時にWaitlistの最新バージョンを確認します。",
+                "アップデートを確認",
+                "確認中...",
+                "新しいバージョンがあります",
+                "今すぐ更新 ↗",
+            ),
+            _ => (
+                "UPDATES",
+                "Check for updates automatically",
+                "Checks for new Waitlist releases on startup.",
+                "Check for updates",
+                "Checking...",
+                "New update available",
+                "Update now ↗",
+            ),
+        };
 
         let (hide_dock_lbl, hide_dock_sub, sec_data, clear_lbl, clear_sub, btn_clear_wl) =
             match lang {
@@ -4796,8 +6613,8 @@ impl WishlistApp {
                 "Todas as promoções",
                 "Apenas favoritos",
                 "Melhor preço",
-                "Bom",
-                "Excelente",
+                "50% ou mais",
+                "75% ou mais",
                 "SISTEMA",
                 "Iniciar Waitlist ao ligar o computador",
                 "Abre o aplicativo automaticamente no login do sistema.",
@@ -4812,8 +6629,8 @@ impl WishlistApp {
                 "Todas las ofertas",
                 "Solo favoritos",
                 "Mejor precio",
-                "Bueno",
-                "Excelente",
+                "50% o más",
+                "75% o más",
                 "SISTEMA",
                 "Iniciar Waitlist al encender el equipo",
                 "Abre la aplicación automáticamente al iniciar sesión.",
@@ -4828,8 +6645,8 @@ impl WishlistApp {
                 "すべてのセール",
                 "お気に入りのみ",
                 "最安値",
-                "お得",
-                "超お得",
+                "50%オフ以上",
+                "75%オフ以上",
                 "システム",
                 "PC起動時にWaitlistを自動起動",
                 "ログイン時にアプリを自動で開きます。",
@@ -4844,8 +6661,8 @@ impl WishlistApp {
                 "All sales",
                 "Favorites only",
                 "Best price",
-                "Good",
-                "Excellent",
+                "50% or more",
+                "75% or more",
                 "SYSTEM",
                 "Launch Waitlist at login",
                 "Automatically start Waitlist when you turn on your computer.",
@@ -4861,81 +6678,128 @@ impl WishlistApp {
             (NotificationMode::Discount75, opt_75),
         ];
 
-        deferred(
-            div()
-                .id("settings-modal-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x0a0d12cc))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(Self::on_close_settings_modal))
-                .child(
-                    div()
-                        .id("settings-modal-dialog")
-                        .w(px(500.0))
-                        .max_h(relative(0.88))
-                        .flex()
-                        .flex_col()
-                        .rounded_sm()
-                        .bg(rgb(STEAM_BG))
-                        .border_1()
-                        .border_color(rgb(STEAM_BORDER))
-                        .shadow_lg()
-                        .overflow_hidden()
-                        .on_click(|_ev, _w, cx| cx.stop_propagation())
-                        .child(div().w_full().h(px(3.0)).flex_shrink_0().bg(rgb(STEAM_BLUE)))
-                        .child(
-                            div()
-                                .px(px(20.0))
-                                .py(px(14.0))
-                                .flex_shrink_0()
-                                .bg(rgb(STEAM_TOPBAR))
-                                .border_b_1()
-                                .border_color(rgb(0x232f3e))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(STEAM_TEXT))
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-close-settings")
-                                        .w(px(24.0))
-                                        .h(px(24.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_sm()
-                                        .hover(|s| {
-                                            s.bg(rgb(STEAM_BTN_SEC_HOVER))
-                                                .text_color(rgb(STEAM_TEXT))
-                                        })
-                                        .cursor_pointer()
-                                        .text_sm()
-                                        .text_color(rgb(STEAM_TEXT_MUTED))
-                                        .on_click(cx.listener(Self::on_close_settings_modal))
-                                        .child("×"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("settings-modal-body-scroll")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .p(px(20.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(18.0))
+        let (backup_lbl, backup_sub, btn_import_lbl, btn_export_lbl) = match lang {
+            AppLanguage::PtBr => (
+                "Backup da Waitlist (JSON)",
+                "Importe ou exporte sua lista de jogos e histórico salvo.",
+                "Importar",
+                "Exportar",
+            ),
+            AppLanguage::EsEs => (
+                "Copia de seguridad (JSON)",
+                "Importa o exporta tu lista de juegos e historial guardado.",
+                "Importar",
+                "Exportar",
+            ),
+            AppLanguage::JaJp => (
+                "バックアップ (JSON)",
+                "ゲームリストと履歴データをインポートまたはエクスポートします。",
+                "インポート",
+                "エクスポート",
+            ),
+            _ => (
+                "Waitlist Backup (JSON)",
+                "Import or export your saved games and price history.",
+                "Import",
+                "Export",
+            ),
+        };
+
+        let btn_back_wl = match lang {
+            AppLanguage::PtBr => "← Voltar para Waitlist",
+            AppLanguage::EsEs => "← Volver a Waitlist",
+            AppLanguage::JaJp => "← Waitlistに戻る",
+            _ => "← Back to Waitlist",
+        };
+        let _ = btn_close;
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .id("settings-page-container")
+                    .w_full()
+                    .max_w(px(760.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    // Page Header Bar
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(14.0))
+                            .bg(rgb(STEAM_SUBHEADER))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .id("btn-settings-back")
+                                            .h(px(32.0))
+                                            .px(px(12.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(rgb(STEAM_BTN_SEC))
+                                            .hover(|s| {
+                                                s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                                    .text_color(rgb(STEAM_TEXT))
+                                            })
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(STEAM_TEXT_SEC))
+                                            .on_click(cx.listener(Self::on_close_settings_modal))
+                                            .child(btn_back_wl),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                svg()
+                                                    .path("icons/settings.svg")
+                                                    .size(px(16.0))
+                                                    .text_color(rgb(STEAM_BLUE)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(STEAM_TEXT))
+                                                    .child(title),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(format!("Waitlist v{}", api::APP_VERSION)),
+                            ),
+                    )
+                    // Settings Content Card
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(20.0))
+                            .bg(rgb(STEAM_CARD_BG))
+                            .flex()
+                            .flex_col()
+                            .gap(px(18.0))
                                 .child(
                                     div()
                                         .flex()
@@ -4952,16 +6816,9 @@ impl WishlistApp {
                                         .child(
                                             div()
                                                 .id("toggle-notif-master")
-                                                .p(px(10.0))
-                                                .rounded_sm()
-                                                .bg(rgb(STEAM_SUBHEADER))
-                                                .border_1()
-                                                .border_color(if notif_enabled {
-                                                    rgb(STEAM_BLUE)
-                                                } else {
-                                                    rgb(0x233547)
-                                                })
-                                                .hover(|s| s.border_color(rgb(STEAM_BLUE)))
+                                                .p(px(12.0))
+                                                .bg(rgb(0x223346))
+                                                .hover(|s| s.bg(rgb(0x2a3f56)))
                                                 .cursor_pointer()
                                                 .flex()
                                                 .flex_row()
@@ -5061,28 +6918,22 @@ impl WishlistApp {
                                                                             ))
                                                                             .h(px(36.0))
                                                                             .px(px(12.0))
-                                                                            .rounded_sm()
                                                                             .bg(if active {
-                                                                                rgb(0x243b52)
+                                                                                rgb(STEAM_BLUE_BTN)
                                                                             } else {
-                                                                                rgb(STEAM_SUBHEADER)
-                                                                            })
-                                                                            .border_1()
-                                                                            .border_color(if active {
-                                                                                rgb(STEAM_BLUE)
-                                                                            } else {
-                                                                                rgb(0x233547)
+                                                                                rgb(0x223346)
                                                                             })
                                                                             .hover(|s| {
-                                                                                s.border_color(rgb(
-                                                                                    STEAM_BLUE,
-                                                                                ))
+                                                                                if active {
+                                                                                    s.bg(rgb(STEAM_BLUE_BTN_HOVER))
+                                                                                } else {
+                                                                                    s.bg(rgb(0x2b4159))
+                                                                                }
                                                                             })
                                                                             .cursor_pointer()
                                                                             .flex()
                                                                             .flex_row()
                                                                             .items_center()
-                                                                            .gap(px(8.0))
                                                                             .on_click(cx.listener(
                                                                                 move |this,
                                                                                       _ev,
@@ -5096,42 +6947,12 @@ impl WishlistApp {
                                                                             ))
                                                                             .child(
                                                                                 div()
-                                                                                    .w(px(14.0))
-                                                                                    .h(px(14.0))
-                                                                                    .flex_shrink_0()
-                                                                                    .rounded_full()
-                                                                                    .border_1()
-                                                                                    .border_color(
-                                                                                        if active {
-                                                                                            rgb(STEAM_BLUE)
-                                                                                        } else {
-                                                                                            rgb(0x4b637a)
-                                                                                        },
-                                                                                    )
-                                                                                    .flex()
-                                                                                    .items_center()
-                                                                                    .justify_center()
-                                                                                    .when(
-                                                                                        active,
-                                                                                        |dot| {
-                                                                                            dot.child(
-                                                                                                div()
-                                                                                                    .w(px(7.0))
-                                                                                                    .h(px(7.0))
-                                                                                                    .rounded_full()
-                                                                                                    .bg(rgb(STEAM_BLUE)),
-                                                                                            )
-                                                                                        },
-                                                                                    ),
-                                                                            )
-                                                                            .child(
-                                                                                div()
                                                                                     .flex_1()
                                                                                     .min_w_0()
                                                                                     .text_xs()
                                                                                     .font_weight(
                                                                                         if active {
-                                                                                            FontWeight::SEMIBOLD
+                                                                                            FontWeight::BOLD
                                                                                         } else {
                                                                                             FontWeight::NORMAL
                                                                                         },
@@ -5170,16 +6991,9 @@ impl WishlistApp {
                                         .child(
                                             div()
                                                 .id("toggle-launch-login")
-                                                .p(px(10.0))
-                                                .rounded_sm()
-                                                .bg(rgb(STEAM_SUBHEADER))
-                                                .border_1()
-                                                .border_color(if autostart {
-                                                    rgb(STEAM_BLUE)
-                                                } else {
-                                                    rgb(0x233547)
-                                                })
-                                                .hover(|s| s.border_color(rgb(STEAM_BLUE)))
+                                                .p(px(12.0))
+                                                .bg(rgb(0x223346))
+                                                .hover(|s| s.bg(rgb(0x2a3f56)))
                                                 .cursor_pointer()
                                                 .flex()
                                                 .flex_row()
@@ -5241,16 +7055,9 @@ impl WishlistApp {
                                             col.child(
                                                 div()
                                                     .id("toggle-hide-dock")
-                                                    .p(px(10.0))
-                                                    .rounded_sm()
-                                                    .bg(rgb(STEAM_SUBHEADER))
-                                                    .border_1()
-                                                    .border_color(if hide_dock {
-                                                        rgb(STEAM_BLUE)
-                                                    } else {
-                                                        rgb(0x233547)
-                                                    })
-                                                    .hover(|s| s.border_color(rgb(STEAM_BLUE)))
+                                                    .p(px(12.0))
+                                                    .bg(rgb(0x223346))
+                                                    .hover(|s| s.bg(rgb(0x2a3f56)))
                                                     .cursor_pointer()
                                                     .flex()
                                                     .flex_row()
@@ -5348,28 +7155,22 @@ impl WishlistApp {
                                                                         ))
                                                                         .h(px(36.0))
                                                                         .px(px(12.0))
-                                                                        .rounded_sm()
                                                                         .bg(if active {
-                                                                            rgb(0x243b52)
+                                                                            rgb(STEAM_BLUE_BTN)
                                                                         } else {
-                                                                            rgb(STEAM_SUBHEADER)
-                                                                        })
-                                                                        .border_1()
-                                                                        .border_color(if active {
-                                                                            rgb(STEAM_BLUE)
-                                                                        } else {
-                                                                            rgb(0x233547)
+                                                                            rgb(0x223346)
                                                                         })
                                                                         .hover(|s| {
-                                                                            s.border_color(rgb(
-                                                                                STEAM_BLUE,
-                                                                            ))
+                                                                            if active {
+                                                                                s.bg(rgb(STEAM_BLUE_BTN_HOVER))
+                                                                            } else {
+                                                                                s.bg(rgb(0x2b4159))
+                                                                            }
                                                                         })
                                                                         .cursor_pointer()
                                                                         .flex()
                                                                         .flex_row()
                                                                         .items_center()
-                                                                        .gap(px(8.0))
                                                                         .on_click(cx.listener(
                                                                             move |this,
                                                                                   _ev,
@@ -5383,42 +7184,12 @@ impl WishlistApp {
                                                                         ))
                                                                         .child(
                                                                             div()
-                                                                                .w(px(14.0))
-                                                                                .h(px(14.0))
-                                                                                .flex_shrink_0()
-                                                                                .rounded_full()
-                                                                                .border_1()
-                                                                                .border_color(
-                                                                                    if active {
-                                                                                        rgb(STEAM_BLUE)
-                                                                                    } else {
-                                                                                        rgb(0x4b637a)
-                                                                                    },
-                                                                                )
-                                                                                .flex()
-                                                                                .items_center()
-                                                                                .justify_center()
-                                                                                .when(
-                                                                                    active,
-                                                                                    |dot| {
-                                                                                        dot.child(
-                                                                                            div()
-                                                                                                .w(px(7.0))
-                                                                                                .h(px(7.0))
-                                                                                                .rounded_full()
-                                                                                                .bg(rgb(STEAM_BLUE)),
-                                                                                        )
-                                                                                    },
-                                                                                ),
-                                                                        )
-                                                                        .child(
-                                                                            div()
                                                                                 .flex_1()
                                                                                 .min_w_0()
                                                                                 .text_xs()
                                                                                 .font_weight(
                                                                                     if active {
-                                                                                        FontWeight::SEMIBOLD
+                                                                                        FontWeight::BOLD
                                                                                     } else {
                                                                                         FontWeight::NORMAL
                                                                                     },
@@ -5440,132 +7211,405 @@ impl WishlistApp {
                                                 ),
                                         ),
                                 )
-                                .when(has_games, |body| {
-                                    body.child(div().w_full().h(px(1.0)).bg(rgb(0x233547)))
+                                .child(div().w_full().h(px(1.0)).bg(rgb(0x233547)))
+                                // Updates Section: Current version, auto-check toggle, manual check & saved Update Now
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(8.0))
                                         .child(
                                             div()
                                                 .flex()
-                                                .flex_col()
-                                                .gap(px(8.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(0xe87b84))
-                                                        .child(sec_data),
+                                                        .text_color(rgb(STEAM_BLUE))
+                                                        .child(sec_updates),
                                                 )
                                                 .child(
                                                     div()
-                                                        .p(px(12.0))
-                                                        .rounded_sm()
+                                                        .px(px(7.0))
+                                                        .py(px(1.0))
                                                         .bg(rgb(STEAM_SUBHEADER))
-                                                        .border_1()
-                                                        .border_color(rgb(0x4a252a))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(STEAM_TEXT_SEC))
+                                                        .child(format!("v{}", api::APP_VERSION)),
+                                                ),
+                                        )
+                                        // Auto check toggle
+                                        .child(
+                                            div()
+                                                .id("toggle-auto-updates")
+                                                .p(px(12.0))
+                                                .bg(rgb(0x223346))
+                                                .hover(|s| s.bg(rgb(0x2a3f56)))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(12.0))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_auto_check_updates(cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap(px(12.0))
+                                                        .flex_col()
+                                                        .gap(px(2.0))
                                                         .child(
                                                             div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap(px(2.0))
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .font_weight(
-                                                                            FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(rgb(STEAM_TEXT))
-                                                                        .child(clear_lbl),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(rgb(
-                                                                            STEAM_TEXT_MUTED,
-                                                                        ))
-                                                                        .child(clear_sub),
-                                                                ),
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(STEAM_TEXT))
+                                                                .child(auto_upd_lbl),
                                                         )
                                                         .child(
                                                             div()
-                                                                .id("btn-clear-waitlist")
+                                                                .text_xs()
+                                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                                .child(auto_upd_sub),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(38.0))
+                                                        .h(px(20.0))
+                                                        .p(px(2.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(if auto_updates {
+                                                            rgb(STEAM_BLUE_BTN)
+                                                        } else {
+                                                            rgb(0x2a3748)
+                                                        })
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .when(auto_updates, |el| el.justify_end())
+                                                        .when(!auto_updates, |el| {
+                                                            el.justify_start()
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w(px(16.0))
+                                                                .h(px(16.0))
+                                                                .rounded_full()
+                                                                .bg(rgb(STEAM_TEXT)),
+                                                        ),
+                                                ),
+                                        )
+                                        // Saved Update Available Card (shown whenever a newer release exists!)
+                                        .when_some(avail_upd, |col, upd| {
+                                            col.child(
+                                                div()
+                                                    .p(px(12.0))
+                                                    
+                                                    .bg(rgb(0x162922))
+                                                    .border_1()
+                                                    .border_l(px(3.0))
+                                                    .border_color(rgb(STEAM_SALE_LIME))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::BOLD)
+                                                                    .text_color(rgb(
+                                                                        STEAM_SALE_LIME,
+                                                                    ))
+                                                                    .child(new_ver_lbl),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(STEAM_TEXT_SEC))
+                                                                    .child(format!(
+                                                                        "v{} → v{}",
+                                                                        api::APP_VERSION,
+                                                                        upd.version
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("btn-update-now-settings")
+                                                            .h(px(32.0))
+                                                            .px(px(12.0))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            
+                                                            .bg(rgb(STEAM_GREEN_BTN))
+                                                            .hover(|s| {
+                                                                s.bg(rgb(STEAM_GREEN_BTN_HOVER))
+                                                            })
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(0xe8f9c8))
+                                                            .on_click(cx.listener(
+                                                                Self::on_install_update_click,
+                                                            ))
+                                                            .child(btn_update_now),
+                                                    ),
+                                            )
+                                        })
+                                        // Manual Check for Updates button + status feedback
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(10.0))
+                                                .child(
+                                                    div()
+                                                        .id("btn-check-updates")
+                                                        .h(px(32.0))
+                                                        .px(px(12.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(rgb(STEAM_BTN_SEC))
+                                                        .hover(|s| {
+                                                            s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                                                .text_color(rgb(STEAM_TEXT))
+                                                        })
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(STEAM_TEXT_SEC))
+                                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                            cx.stop_propagation();
+                                                            this.check_for_updates(true, cx);
+                                                        }))
+                                                        .child(if is_checking_upd {
+                                                            checking_upd_lbl
+                                                        } else {
+                                                            btn_check_upd
+                                                        }),
+                                                )
+                                                .when_some(upd_feedback, |row, msg| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .text_color(rgb(STEAM_TEXT_MUTED))
+                                                            .child(msg),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(div().w_full().h(px(1.0)).bg(rgb(0x233547)))
+                                // Data Section: Import / Export Backup + Clear Waitlist
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(STEAM_BLUE))
+                                                .child(sec_data),
+                                        )
+                                        // Backup Import / Export row
+                                        .child(
+                                            div()
+                                                .p(px(12.0))
+                                                .bg(rgb(0x223346))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(STEAM_TEXT))
+                                                                .child(backup_lbl),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                                .child(backup_sub),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .flex_shrink_0()
+                                                        .child(
+                                                            div()
+                                                                .id("btn-import")
                                                                 .h(px(32.0))
                                                                 .px(px(12.0))
-                                                                .flex_shrink_0()
                                                                 .flex()
+                                                                .flex_row()
                                                                 .items_center()
-                                                                .justify_center()
-                                                                .rounded_sm()
-                                                                .bg(rgb(STEAM_DANGER_BG))
-                                                                .border_1()
-                                                                .border_color(rgb(
-                                                                    STEAM_DANGER_BORDER,
-                                                                ))
+                                                                .gap(px(6.0))
+                                                                .bg(rgb(STEAM_BTN_SEC))
                                                                 .hover(|s| {
-                                                                    s.bg(rgb(STEAM_DANGER_HOVER))
+                                                                    s.bg(rgb(STEAM_BTN_SEC_HOVER))
                                                                         .text_color(rgb(STEAM_TEXT))
                                                                 })
                                                                 .cursor_pointer()
                                                                 .text_xs()
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(rgb(0xffc7c7))
-                                                                .on_click(cx.listener(
-                                                                    Self::on_open_clear_modal,
-                                                                ))
-                                                                .child(btn_clear_wl),
-                                                        ),
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(STEAM_TEXT_SEC))
+                                                                .on_click(
+                                                                    cx.listener(Self::on_import_click),
+                                                                )
+                                                                .child(
+                                                                    svg()
+                                                                        .path("icons/import.svg")
+                                                                        .size(px(14.0))
+                                                                        .text_color(rgb(
+                                                                            STEAM_TEXT_SEC,
+                                                                        )),
+                                                                )
+                                                                .child(btn_import_lbl),
+                                                        )
+                                                        .when(has_games, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .id("btn-export")
+                                                                    .h(px(32.0))
+                                                                    .px(px(12.0))
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(6.0))
+                                                                    .bg(rgb(STEAM_BTN_SEC))
+                                                                    .hover(|s| {
+                                                                        s.bg(rgb(
+                                                                            STEAM_BTN_SEC_HOVER,
+                                                                        ))
+                                                                        .text_color(rgb(STEAM_TEXT))
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(rgb(STEAM_TEXT_SEC))
+                                                                    .on_click(cx.listener(
+                                                                        Self::on_export_click,
+                                                                    ))
+                                                                    .child(
+                                                                        svg()
+                                                                            .path(
+                                                                                "icons/export.svg",
+                                                                            )
+                                                                            .size(px(14.0))
+                                                                            .text_color(rgb(
+                                                                                STEAM_TEXT_SEC,
+                                                                            )),
+                                                                    )
+                                                                    .child(btn_export_lbl),
+                                                            )
+                                                        }),
                                                 ),
                                         )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .px(px(20.0))
-                                .py(px(14.0))
-                                .bg(rgb(STEAM_SUBHEADER))
-                                .border_t_1()
-                                .border_color(rgb(0x232f3e))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .id("btn-settings-close")
-                                        .h(px(34.0))
-                                        .px(px(18.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_sm()
-                                        .bg(rgb(STEAM_BLUE_BTN))
-                                        .hover(|s| s.bg(rgb(STEAM_BLUE_BTN_HOVER)))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(STEAM_TEXT))
-                                        .on_click(cx.listener(Self::on_close_settings_modal))
-                                        .child(btn_close),
+                                        // Clear Waitlist row
+                                        .when(has_games, |col| {
+                                            col.child(
+                                                div()
+                                                    .p(px(12.0))
+                                                    .bg(rgb(0x223346))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(rgb(STEAM_TEXT))
+                                                                    .child(clear_lbl),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(
+                                                                        STEAM_TEXT_MUTED,
+                                                                    ))
+                                                                    .child(clear_sub),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("btn-clear-waitlist")
+                                                            .h(px(32.0))
+                                                            .px(px(12.0))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .bg(rgb(STEAM_DANGER_BG))
+                                                            .hover(|s| {
+                                                                s.bg(rgb(STEAM_DANGER_HOVER))
+                                                                    .text_color(rgb(STEAM_TEXT))
+                                                            })
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(0xffc7c7))
+                                                            .on_click(cx.listener(
+                                                                Self::on_open_clear_modal,
+                                                            ))
+                                                            .child(btn_clear_wl),
+                                                    ),
+                                            )
+                                        }),
                                 ),
-                        )
-                        .with_animation(
-                            "settings-modal-enter",
-                            Animation::new(Duration::from_millis(160)),
-                            |el, delta| el.opacity(delta),
                         ),
-                )
-                .with_animation(
-                    "settings-backdrop-enter",
-                    Animation::new(Duration::from_millis(140)),
-                    |el, delta| el.opacity(delta),
-                ),
-        )
-        .with_priority(10)
+            )
     }
 
     /// Steam Account Modal — cleanly separated into 3 states with scrollable body:
@@ -5667,10 +7711,8 @@ impl WishlistApp {
                         .max_h(relative(0.88))
                         .flex()
                         .flex_col()
-                        .rounded_sm()
+                        
                         .bg(rgb(STEAM_BG))
-                        .border_1()
-                        .border_color(rgb(STEAM_BORDER))
                         .shadow_lg()
                         .overflow_hidden()
                         .on_click(|_ev, _w, cx| cx.stop_propagation())
@@ -5703,7 +7745,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .hover(|s| {
                                             s.bg(rgb(STEAM_BTN_SEC_HOVER))
                                                 .text_color(rgb(STEAM_TEXT))
@@ -5756,7 +7798,7 @@ impl WishlistApp {
                                                 .relative()
                                                 .w(px(58.0))
                                                 .h(px(58.0))
-                                                .rounded_md()
+                                                
                                                 .overflow_hidden()
                                                 .border_1()
                                                 .border_color(rgb(STEAM_BLUE))
@@ -5896,7 +7938,7 @@ impl WishlistApp {
                                         .child(
                                             div()
                                                 .p(px(12.0))
-                                                .rounded_sm()
+                                                
                                                 .bg(rgb(STEAM_SUBHEADER))
                                                 .border_1()
                                                 .border_color(rgb(0x2c445c))
@@ -5952,7 +7994,7 @@ impl WishlistApp {
                                         .child(
                                             div()
                                                 .p(px(14.0))
-                                                .rounded_sm()
+                                                
                                                 .bg(rgb(STEAM_SUBHEADER))
                                                 .border_1()
                                                 .border_color(rgb(0x2c445c))
@@ -5970,7 +8012,7 @@ impl WishlistApp {
                                                             div()
                                                                 .w(px(48.0))
                                                                 .h(px(48.0))
-                                                                .rounded_sm()
+                                                                
                                                                 .overflow_hidden()
                                                                 .border_1()
                                                                 .border_color(rgb(0x57cbde))
@@ -5987,7 +8029,7 @@ impl WishlistApp {
                                                             div()
                                                                 .w(px(48.0))
                                                                 .h(px(48.0))
-                                                                .rounded_sm()
+                                                                
                                                                 .bg(rgb(0x2a475e))
                                                                 .border_1()
                                                                 .border_color(rgb(0x57cbde))
@@ -6047,7 +8089,7 @@ impl WishlistApp {
                                         .child(
                                             div()
                                                 .p(px(14.0))
-                                                .rounded_sm()
+                                                
                                                 .bg(rgb(STEAM_SUBHEADER))
                                                 .border_1()
                                                 .border_color(rgb(0x233547))
@@ -6160,7 +8202,7 @@ impl WishlistApp {
                                                 div()
                                                     .px(px(12.0))
                                                     .py(px(8.0))
-                                                    .rounded_sm()
+                                                    
                                                     .bg(rgb(STEAM_DANGER_BG))
                                                     .border_1()
                                                     .border_color(rgb(STEAM_DANGER_BORDER))
@@ -6180,7 +8222,7 @@ impl WishlistApp {
                                                         .w_full()
                                                         .h(px(40.0))
                                                         .px(px(14.0))
-                                                        .rounded_sm()
+                                                        
                                                         .bg(rgb(0x1f3447))
                                                         .border_1()
                                                         .border_color(rgb(STEAM_BLUE))
@@ -6243,7 +8285,7 @@ impl WishlistApp {
                                                                 .id("btn-cancel-steam-openid")
                                                                 .px(px(9.0))
                                                                 .py(px(4.0))
-                                                                .rounded_sm()
+                                                                
                                                                 .bg(rgb(STEAM_BTN_SEC))
                                                                 .hover(|s| {
                                                                     s.bg(rgb(STEAM_BTN_SEC_HOVER))
@@ -6272,7 +8314,7 @@ impl WishlistApp {
                                                                 .id("btn-steam-openid-login")
                                                                 .w_full()
                                                                 .h(px(40.0))
-                                                                .rounded_sm()
+                                                                
                                                                 .bg(rgb(STEAM_GREEN_BTN))
                                                                 .border_1()
                                                                 .border_color(rgb(0x7ca61c))
@@ -6351,7 +8393,7 @@ impl WishlistApp {
                                                         .flex_row()
                                                         .items_center()
                                                         .gap(px(6.0))
-                                                        .rounded_sm()
+                                                        
                                                         .bg(rgb(STEAM_INPUT_BG))
                                                         .border_1()
                                                         .border_color(if is_focused {
@@ -6422,7 +8464,7 @@ impl WishlistApp {
                                                                     .flex()
                                                                     .items_center()
                                                                     .justify_center()
-                                                                    .rounded_sm()
+                                                                    
                                                                     .hover(|s| {
                                                                         s.bg(rgb(
                                                                             STEAM_BTN_SEC_HOVER,
@@ -6459,7 +8501,7 @@ impl WishlistApp {
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
-                                                                .rounded_sm()
+                                                                
                                                                 .bg(rgb(STEAM_BTN_SEC))
                                                                 .hover(|s| {
                                                                     s.bg(rgb(STEAM_BTN_SEC_HOVER))
@@ -6487,7 +8529,7 @@ impl WishlistApp {
                                                 .w_full()
                                                 .min_w_0()
                                                 .p(px(14.0))
-                                                .rounded_sm()
+                                                
                                                 .bg(rgb(STEAM_SUBHEADER))
                                                 .border_1()
                                                 .border_color(rgb(0x233547))
@@ -6580,7 +8622,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .bg(rgb(STEAM_DANGER_BG))
                                         .hover(|s| s.bg(rgb(STEAM_DANGER_HOVER)))
                                         .cursor_pointer()
@@ -6610,7 +8652,7 @@ impl WishlistApp {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .rounded_sm()
+                                                
                                                 .bg(rgb(STEAM_BTN_SEC))
                                                 .hover(|s| {
                                                     s.bg(rgb(STEAM_BTN_SEC_HOVER))
@@ -6634,7 +8676,7 @@ impl WishlistApp {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .rounded_sm()
+                                                
                                                 .bg(if has_linked && !self.is_linking_steam {
                                                     rgb(STEAM_BLUE_BTN)
                                                 } else {
@@ -6673,7 +8715,7 @@ impl WishlistApp {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded_sm()
+                                                    
                                                     .bg(rgb(0xa82832))
                                                     .hover(|s| s.bg(rgb(0xc9323e)))
                                                     .cursor_pointer()
@@ -6695,7 +8737,7 @@ impl WishlistApp {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded_sm()
+                                                    
                                                     .bg(rgb(STEAM_BLUE_BTN))
                                                     .hover(|s| s.bg(rgb(STEAM_BLUE_BTN_HOVER)))
                                                     .cursor_pointer()
@@ -6794,10 +8836,8 @@ impl WishlistApp {
                         .max_h(relative(0.88))
                         .flex()
                         .flex_col()
-                        .rounded_sm()
+                        
                         .bg(rgb(STEAM_BG))
-                        .border_1()
-                        .border_color(rgb(STEAM_BORDER))
                         .shadow_lg()
                         .overflow_hidden()
                         .on_click(|_ev, _w, cx| cx.stop_propagation())
@@ -6828,7 +8868,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .hover(|s| {
                                             s.bg(rgb(STEAM_BTN_SEC_HOVER))
                                                 .text_color(rgb(STEAM_TEXT))
@@ -6886,7 +8926,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .bg(rgb(STEAM_BTN_SEC))
                                         .hover(|s| {
                                             s.bg(rgb(STEAM_BTN_SEC_HOVER))
@@ -6907,7 +8947,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .bg(rgb(0xa82832))
                                         .hover(|s| s.bg(rgb(0xc9323e)))
                                         .cursor_pointer()
@@ -6986,10 +9026,8 @@ impl WishlistApp {
                         .max_h(relative(0.88))
                         .flex()
                         .flex_col()
-                        .rounded_sm()
+                        
                         .bg(rgb(STEAM_BG))
-                        .border_1()
-                        .border_color(rgb(STEAM_BORDER))
                         .shadow_lg()
                         .overflow_hidden()
                         .on_click(|_ev, _w, cx| cx.stop_propagation())
@@ -7020,7 +9058,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .hover(|s| {
                                             s.bg(rgb(STEAM_BTN_SEC_HOVER))
                                                 .text_color(rgb(STEAM_TEXT))
@@ -7066,7 +9104,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .bg(rgb(STEAM_BTN_SEC))
                                         .hover(|s| {
                                             s.bg(rgb(STEAM_BTN_SEC_HOVER))
@@ -7087,7 +9125,7 @@ impl WishlistApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        
                                         .bg(rgb(0xa82832))
                                         .hover(|s| s.bg(rgb(0xc9323e)))
                                         .cursor_pointer()
@@ -7122,7 +9160,7 @@ impl WishlistApp {
             .items_center()
             .gap(px(14.0))
             .p(px(12.0))
-            .rounded_sm()
+            
             .bg(rgb(STEAM_CARD_BG))
             .border_1()
             .border_color(rgb(0x233345))
@@ -7187,6 +9225,7 @@ impl WishlistApp {
         }
 
         let lang = self.lang();
+        let currency = self.currency();
         let appid = game.appid;
         let on_sale = game.price.is_on_sale();
         let usd_rate = self.state.usd_to_brl;
@@ -7231,7 +9270,7 @@ impl WishlistApp {
                 .w(px(176.0))
                 .h(px(82.0))
                 .flex_shrink_0()
-                .rounded_sm()
+                
                 .overflow_hidden()
                 .bg(rgb(STEAM_INPUT_BG))
                 .child(
@@ -7255,7 +9294,7 @@ impl WishlistApp {
                 .w(px(176.0))
                 .h(px(82.0))
                 .flex_shrink_0()
-                .rounded_sm()
+                
                 .bg(rgb(STEAM_INPUT_BG))
                 .border_1()
                 .border_color(rgb(STEAM_BORDER))
@@ -7268,125 +9307,50 @@ impl WishlistApp {
                 .into_any_element()
         };
 
-        let base_price = game.price.display_base_price(lang);
-        let current_price = game.price.display_current_price(lang);
         let historical_low = game
             .price
-            .display_historical_low(lang, usd_rate)
+            .display_historical_low(currency, usd_rate)
             .map(|s| s.to_uppercase());
 
         let (
             record_lbl,
             new_record_ribbon_lbl,
             best_ribbon_lbl,
-            good_ribbon_lbl,
-            excellent_ribbon_lbl,
             off_wishlist_lbl,
         ) = match lang {
             AppLanguage::PtBr => (
                 "RECORDE",
                 "NOVO RECORDE",
                 "MELHOR PREÇO",
-                "BOM",
-                "EXCELENTE",
                 "FORA DA WISHLIST",
             ),
             AppLanguage::EsEs => (
                 "RÉCORD",
                 "NUEVO RÉCORD",
                 "MEJOR PRECIO",
-                "BUENO",
-                "EXCELENTE",
                 "FUERA DE WISHLIST",
             ),
             AppLanguage::JaJp => (
                 "最安値記録",
                 "最安値更新",
                 "最安値",
-                "お得",
-                "超お得",
                 "リスト外",
             ),
             _ => (
                 "ALL-TIME LOW",
                 "NEW RECORD",
                 "BEST PRICE",
-                "GOOD",
-                "EXCELLENT",
                 "NOT ON WISHLIST",
             ),
         };
-        let discount_tier_lbl: Option<&'static str> = if !is_best_ever {
-            if game.price.discount_percent >= 75 {
-                Some(excellent_ribbon_lbl)
-            } else if game.price.discount_percent >= 50 {
-                Some(good_ribbon_lbl)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let has_primary_tag = is_best_ever || discount_tier_lbl.is_some();
+        let is_planned = self.planned_appids.contains(&appid);
+        let cheaper_ext = game
+            .price
+            .cheaper_external_deal(usd_rate)
+            .map(|(s, c, d)| (s.to_string(), currency.format_cents(c), d.to_string()));
+        let has_primary_tag = is_best_ever;
 
-        let steam_price_widget = if on_sale {
-            div()
-                .flex()
-                .flex_row()
-                .rounded_sm()
-                .overflow_hidden()
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(STEAM_SALE_BADGE_BG))
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(STEAM_SALE_LIME))
-                        .child(format!("-{}%", game.price.discount_percent)),
-                )
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .bg(rgb(STEAM_PRICE_BOX))
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .justify_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(STEAM_PRICE_STRIKE))
-                                .line_through()
-                                .child(base_price),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(STEAM_SALE_LIME))
-                                .child(current_price),
-                        ),
-                )
-        } else {
-            // Match the exact sharp corners, padding, and height of the on-sale price box
-            div()
-                .h(px(34.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(STEAM_PRICE_BOX))
-                .flex_shrink_0()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(STEAM_PRICE_NORMAL))
-                .child(current_price)
-        };
+        let steam_price_widget = Self::render_steam_price_box(game, lang, currency, usd_rate);
 
         div()
             .id(SharedString::from(format!("game-card-{}", appid)))
@@ -7398,29 +9362,14 @@ impl WishlistApp {
             .items_center()
             .gap(px(14.0))
             .p(px(12.0))
-            .rounded_sm()
             .bg(card_bg)
-            .border_1()
-            .when(is_best_ever, |el| el.border_l(px(3.0)))
-            .border_color(border_color)
-            .hover(move |s| {
-                s.bg(card_hover_bg).border_color(if is_new_record {
-                    rgb(0xffdd57)
-                } else if is_best_ever {
-                    rgb(STEAM_BLUE)
-                } else if on_sale {
-                    rgb(STEAM_SALE_LIME)
-                } else {
-                    rgb(STEAM_BLUE)
-                })
+            .when(is_best_ever || on_sale, |el| {
+                el.border_l(px(3.0)).border_color(border_color)
             })
+            .hover(move |s| s.bg(card_hover_bg))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _ev, _w, cx| {
-                let url = match this.state.open_links_in {
-                    OpenLinksIn::SteamClient => format!("steam://store/{}", appid),
-                    OpenLinksIn::Browser => format!("https://store.steampowered.com/app/{}/", appid),
-                };
-                cx.open_url(&url);
+                this.open_detail_modal(appid, cx);
             }))
             .child(cover_el)
             .child(
@@ -7464,35 +9413,62 @@ impl WishlistApp {
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!(
-                                                        "fav-game-{}",
+                                                        "plan-game-{}",
                                                         appid
                                                     )))
-                                                    .w(px(22.0))
-                                                    .h(px(22.0))
+                                                    .w(px(28.0))
+                                                    .h(px(28.0))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded_sm()
+                                                    .bg(if is_planned {
+                                                        rgba(0xbeee1126)
+                                                    } else {
+                                                        rgba(0xffffff0a)
+                                                    })
+                                                    .hover(|s| s.bg(rgba(0xbeee1138)))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, _w, cx| {
+                                                            cx.stop_propagation();
+                                                            this.toggle_planned_game(appid, cx);
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/cart.svg")
+                                                            .size(px(14.0))
+                                                            .text_color(if is_planned {
+                                                                rgb(STEAM_SALE_LIME)
+                                                            } else {
+                                                                rgb(STEAM_TEXT_SEC)
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "fav-game-{}",
+                                                        appid
+                                                    )))
+                                                    .w(px(28.0))
+                                                    .h(px(28.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
                                                     .bg(if is_fav {
-                                                        rgba(0xf5c51822)
+                                                        rgba(0xf5c51824)
                                                     } else {
-                                                        rgba(0x0b101766)
+                                                        rgba(0xffffff0a)
                                                     })
-                                                    .border_1()
-                                                    .border_color(if is_fav {
-                                                        rgba(0xf5c51877)
-                                                    } else {
-                                                        rgba(0xffffff14)
-                                                    })
-                                                    .text_xs()
+                                                    .text_sm()
                                                     .text_color(if is_fav {
                                                         rgb(STEAM_STAR_GOLD)
                                                     } else {
-                                                        rgb(STEAM_TEXT_MUTED)
+                                                        rgb(STEAM_TEXT_SEC)
                                                     })
                                                     .hover(|s| {
-                                                        s.bg(rgba(0xf5c51833))
-                                                            .border_color(rgb(STEAM_STAR_GOLD))
+                                                        s.bg(rgba(0xf5c51836))
                                                             .text_color(rgb(STEAM_STAR_GOLD))
                                                     })
                                                     .cursor_pointer()
@@ -7510,21 +9486,17 @@ impl WishlistApp {
                                                         "rm-game-{}",
                                                         appid
                                                     )))
-                                                    .w(px(22.0))
-                                                    .h(px(22.0))
+                                                    .w(px(28.0))
+                                                    .h(px(28.0))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .rounded_sm()
-                                                    .bg(rgba(0x0b101766))
-                                                    .border_1()
-                                                    .border_color(rgba(0xffffff14))
-                                                    .text_xs()
+                                                    .bg(rgba(0xffffff0a))
+                                                    .text_sm()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(STEAM_TEXT_MUTED))
                                                     .hover(|s| {
                                                         s.bg(rgb(STEAM_DANGER_BG))
-                                                            .border_color(rgb(STEAM_DANGER_BORDER))
                                                             .text_color(rgb(0xffb4b4))
                                                     })
                                                     .cursor_pointer()
@@ -7566,10 +9538,49 @@ impl WishlistApp {
                                         .gap(px(1.0))
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(STEAM_TEXT_MUTED))
-                                                .child(record_lbl),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(STEAM_TEXT_MUTED))
+                                                        .child(record_lbl),
+                                                )
+                                                .when_some(
+                                                    cheaper_ext.clone(),
+                                                    |row, (store, ext_price, deal_id)| {
+                                                        row.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "card-ext-{}",
+                                                                    appid
+                                                                )))
+                                                                .px(px(5.0))
+                                                                .bg(rgba(0x10d99622))
+                                                                .hover(|s| {
+                                                                    s.bg(rgba(0x10d9963a))
+                                                                })
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(STEAM_TARGET_MINT))
+                                                                .on_click(move |_ev, _w, cx| {
+                                                                    cx.stop_propagation();
+                                                                    cx.open_url(&format!(
+                                                                        "https://www.cheapshark.com/redirect?dealID={}",
+                                                                        deal_id
+                                                                    ));
+                                                                })
+                                                                .child(format!(
+                                                                    "↗ {} ~{}",
+                                                                    store, ext_price
+                                                                )),
+                                                        )
+                                                    },
+                                                ),
                                         )
                                         .child(marquee_text(
                                             hist,
@@ -7598,10 +9609,49 @@ impl WishlistApp {
                                         .gap(px(4.0))
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(STEAM_TEXT_MUTED))
-                                                .child(record_lbl),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(STEAM_TEXT_MUTED))
+                                                        .child(record_lbl),
+                                                )
+                                                .when_some(
+                                                    cheaper_ext.clone(),
+                                                    |row, (store, ext_price, deal_id)| {
+                                                        row.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "card-ext-{}",
+                                                                    appid
+                                                                )))
+                                                                .px(px(5.0))
+                                                                .bg(rgba(0x10d99622))
+                                                                .hover(|s| {
+                                                                    s.bg(rgba(0x10d9963a))
+                                                                })
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(STEAM_TARGET_MINT))
+                                                                .on_click(move |_ev, _w, cx| {
+                                                                    cx.stop_propagation();
+                                                                    cx.open_url(&format!(
+                                                                        "https://www.cheapshark.com/redirect?dealID={}",
+                                                                        deal_id
+                                                                    ));
+                                                                })
+                                                                .child(format!(
+                                                                    "↗ {} ~{}",
+                                                                    store, ext_price
+                                                                )),
+                                                        )
+                                                    },
+                                                ),
                                         )
                                         .child(shimmer_block(
                                             SharedString::from(format!("skel-rec-{}", appid)),
@@ -7636,7 +9686,7 @@ impl WishlistApp {
                                 div()
                                     .px(px(8.0))
                                     .py(px(2.0))
-                                    .rounded_br_md()
+                                    
                                     .bg(if is_new_record {
                                         rgb(STEAM_STAR_GOLD)
                                     } else {
@@ -7671,26 +9721,13 @@ impl WishlistApp {
                                     }),
                             )
                         })
-                        .when_some(discount_tier_lbl, |row, tier_lbl| {
-                            row.child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded_br_md()
-                                    .bg(rgb(STEAM_SALE_BADGE_BG))
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(STEAM_SALE_LIME))
-                                    .child(tier_lbl),
-                            )
-                        })
                         .when(is_off_wishlist, |row| {
                             row.child(
                                 div()
                                     .px(px(7.0))
                                     .py(px(2.0))
-                                    .when(!has_primary_tag, |tag| tag.rounded_br_md())
-                                    .when(has_primary_tag, |tag| tag.rounded_b_md())
+                                    .when(!has_primary_tag, |tag| tag)
+                                    .when(has_primary_tag, |tag| tag)
                                     .bg(rgba(0x16202de6))
                                     .border_r_1()
                                     .border_b_1()
@@ -7711,6 +9748,1091 @@ impl WishlistApp {
             )
             .into_any_element()
     }
+
+    /// Interactive SteamDB-style step-line price history chart drawn in GPUI canvas.
+    /// Hovering anywhere on the plot shows the exact date, price, and discount for that period.
+    fn render_price_history_chart(
+        &self,
+        game: &WishlistGame,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.lang();
+        let currency = self.currency();
+        let usd_rate = self.state.usd_to_brl;
+        let now_ts = Utc::now().timestamp();
+
+        let base_cents = game
+            .price
+            .base_cents
+            .or(game.price.current_cents)
+            .unwrap_or(0);
+        let cur_cents = game.price.current_cents.unwrap_or(base_cents);
+        let hist_low_cents = game.price.estimated_historical_low_cents(usd_rate);
+
+        if game.price.is_free || base_cents == 0 {
+            let empty_lbl = match lang {
+                AppLanguage::PtBr => "Jogo gratuito ou sem histórico de preço disponível.",
+                AppLanguage::EsEs => "Juego gratuito o sin historial de precios disponible.",
+                AppLanguage::JaJp => "無料ゲーム、または価格履歴データがありません。",
+                _ => "Free game or no price history available.",
+            };
+            return div()
+                .w_full()
+                .h(px(72.0))
+                .bg(rgb(STEAM_INPUT_BG))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(STEAM_TEXT_MUTED))
+                .child(empty_lbl)
+                .into_any_element();
+        }
+
+        // Build chronological (timestamp, price_cents, is_record_marker) points
+        let mut pts: Vec<(i64, u64, bool)> = Vec::new();
+        let start_ts = game
+            .price
+            .historical_low_date
+            .map(|d| d - 90 * 86_400)
+            .unwrap_or(now_ts - 180 * 86_400);
+
+        pts.push((start_ts, base_cents, false));
+
+        if let Some(low_c) = hist_low_cents {
+            let low_ts = game
+                .price
+                .historical_low_date
+                .filter(|&d| d > start_ts && d < now_ts)
+                .unwrap_or(start_ts + (now_ts - start_ts) / 2);
+            pts.push((low_ts, low_c, true));
+            let after_ts = (low_ts + 14 * 86_400).min(now_ts - 86_400);
+            if after_ts > low_ts && cur_cents != low_c {
+                pts.push((after_ts, base_cents, false));
+            }
+        }
+
+        for hp in &game.price.price_history {
+            if hp.timestamp >= start_ts && hp.timestamp <= now_ts {
+                pts.push((hp.timestamp, hp.price_cents, false));
+            }
+        }
+
+        pts.push((now_ts, cur_cents, false));
+        pts.sort_by_key(|p| p.0);
+
+        let mut min_c = cur_cents.min(base_cents);
+        let mut max_c = cur_cents.max(base_cents);
+        if let Some(low_c) = hist_low_cents {
+            min_c = min_c.min(low_c);
+        }
+        for &(_, c, _) in &pts {
+            min_c = min_c.min(c);
+            max_c = max_c.max(c);
+        }
+        let y_min = ((min_c as f64) * 0.85).floor().max(0.0) as u64;
+        let y_max = max_c.max(y_min + 100);
+        let y_mid = (y_min + y_max) / 2;
+
+        let min_ts = pts.first().map(|p| p.0).unwrap_or(start_ts);
+        let max_ts = pts.last().map(|p| p.0).unwrap_or(now_ts).max(min_ts + 1);
+
+        let fmt_month = |ts: i64| -> String {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .map(|dt| dt.format("%m/%Y").to_string())
+                .unwrap_or_default()
+        };
+        let fmt_exact = |ts: i64| -> String {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .map(|dt| match lang {
+                    AppLanguage::EnUs => dt.format("%m/%d/%Y").to_string(),
+                    AppLanguage::JaJp => dt.format("%Y/%m/%d").to_string(),
+                    _ => dt.format("%d/%m/%Y").to_string(),
+                })
+                .unwrap_or_default()
+        };
+
+        let left_date = fmt_month(min_ts);
+        let record_date = game.price.historical_low_date.map(fmt_month);
+        let right_date = match lang {
+            AppLanguage::PtBr => "Hoje",
+            AppLanguage::EsEs => "Hoy",
+            AppLanguage::JaJp => "今日",
+            _ => "Today",
+        };
+        let (leg_steam, leg_record, leg_now, hover_hint) = match lang {
+            AppLanguage::PtBr => (
+                "Steam",
+                "Recorde",
+                "Atual",
+                "Passe o mouse no gráfico para ver a data, preço e desconto",
+            ),
+            AppLanguage::EsEs => (
+                "Steam",
+                "Récord",
+                "Actual",
+                "Pasa el cursor sobre el gráfico para ver fecha, precio y descuento",
+            ),
+            AppLanguage::JaJp => (
+                "Steam",
+                "最安値",
+                "現在",
+                "グラフにカーソルを合わせると日付・価格・割引率を表示",
+            ),
+            _ => (
+                "Steam",
+                "All-time low",
+                "Now",
+                "Hover over the chart to inspect exact date, price & discount",
+            ),
+        };
+
+        // Compute hovered step-line value when cursor is over the chart
+        let hover_frac = self.chart_hover_x;
+        let hover_info: Option<(i64, u64, u32, bool)> = hover_frac.map(|frac| {
+            let hover_ts = min_ts + ((frac.clamp(0.0, 1.0) as f64) * ((max_ts - min_ts) as f64)).round() as i64;
+            let mut active_pt = pts[0];
+            for &p in &pts {
+                if p.0 <= hover_ts {
+                    active_pt = p;
+                } else {
+                    break;
+                }
+            }
+            let disc = if base_cents > 0 && active_pt.1 < base_cents {
+                (((base_cents - active_pt.1) as f64 / base_cents as f64) * 100.0).round() as u32
+            } else {
+                0
+            };
+            (hover_ts, active_pt.1, disc, active_pt.2)
+        });
+
+        let pts_for_canvas = pts;
+        let bounds_ref = self.chart_plot_bounds.clone();
+        let hover_for_canvas = hover_info.map(|(ts, c, _, _)| (ts, c));
+
+        div()
+            .w_full()
+            .bg(rgb(STEAM_INPUT_BG))
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            // Interactive hover readout bar
+            .child(
+                div()
+                    .w_full()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .bg(rgb(0x16222e))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(if let Some((h_ts, h_cents, h_disc, is_rec)) = hover_info {
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(STEAM_TEXT_SEC))
+                                            .child(fmt_exact(h_ts)),
+                                    )
+                                    .when(is_rec, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .bg(rgba(0xf5c51824))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(STEAM_STAR_GOLD))
+                                                .child(leg_record),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(h_disc > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .bg(rgb(STEAM_SALE_BADGE_BG))
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(STEAM_SALE_LIME))
+                                                .child(format!("-{}%", h_disc)),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(STEAM_TEXT))
+                                            .child(currency.format_cents(h_cents)),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(STEAM_TEXT_MUTED))
+                            .child(hover_hint)
+                            .into_any_element()
+                    }),
+            )
+            // Chart row: Y-axis labels + Interactive Canvas
+            .child(
+                div()
+                    .w_full()
+                    .h(px(136.0))
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(64.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .items_end()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(currency.format_cents(y_max)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(currency.format_cents(y_mid)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(currency.format_cents(y_min)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("price-chart-plot-area")
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _w, cx| {
+                                let (left, width) = this
+                                    .chart_plot_bounds
+                                    .lock()
+                                    .map(|g| *g)
+                                    .unwrap_or((0.0, 0.0));
+                                if width > 10.0 {
+                                    let mx: f32 = ev.position.x.into();
+                                    let frac = ((mx - left) / width).clamp(0.0, 1.0);
+                                    this.chart_hover_x = Some(frac);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+                                if !hovered && this.chart_hover_x.is_some() {
+                                    this.chart_hover_x = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                canvas(
+                                    move |bounds, _window, _cx| {
+                                        if let Ok(mut g) = bounds_ref.lock() {
+                                            *g = (bounds.left().into(), bounds.size.width.into());
+                                        }
+                                    },
+                                    move |bounds, _, window, _cx| {
+                                        let left: f32 = bounds.left().into();
+                                        let top: f32 = bounds.top().into();
+                                        let w: f32 = bounds.size.width.into();
+                                        let h: f32 = bounds.size.height.into();
+                                        if w <= 10.0 || h <= 10.0 {
+                                            return;
+                                        }
+                                        let pad_y = 6.0_f32;
+                                        let plot_h = (h - pad_y * 2.0).max(1.0);
+                                        let y_span = (y_max - y_min).max(1) as f32;
+                                        let t_span = (max_ts - min_ts).max(1) as f32;
+
+                                        let map_x = |ts: i64| -> f32 {
+                                            left + (((ts - min_ts) as f32) / t_span)
+                                                .clamp(0.0, 1.0)
+                                                * w
+                                        };
+                                        let map_y = |c: u64| -> f32 {
+                                            let norm = ((c.saturating_sub(y_min)) as f32 / y_span)
+                                                .clamp(0.0, 1.0);
+                                            top + pad_y + (1.0 - norm) * plot_h
+                                        };
+
+                                        // 3 subtle horizontal gridlines
+                                        for frac in [0.0_f32, 0.5, 1.0] {
+                                            let gy = top + pad_y + frac * plot_h;
+                                            window.paint_quad(fill(
+                                                Bounds::from_corners(
+                                                    point(px(left), px(gy)),
+                                                    point(px(left + w), px(gy + 1.0)),
+                                                ),
+                                                rgba(0xffffff12),
+                                            ));
+                                        }
+
+                                        // SteamDB step-line + translucent fill under each step
+                                        let bottom_y = top + h;
+                                        for pair in pts_for_canvas.windows(2) {
+                                            let x0 = map_x(pair[0].0);
+                                            let y0 = map_y(pair[0].1);
+                                            let x1 = map_x(pair[1].0);
+                                            let y1 = map_y(pair[1].1);
+
+                                            if x1 > x0 {
+                                                window.paint_quad(fill(
+                                                    Bounds::from_corners(
+                                                        point(px(x0), px(y0)),
+                                                        point(px(x1), px(bottom_y)),
+                                                    ),
+                                                    rgba(0x66c0f418),
+                                                ));
+                                                window.paint_quad(fill(
+                                                    Bounds::from_corners(
+                                                        point(px(x0), px(y0 - 1.0)),
+                                                        point(px(x1), px(y0 + 1.0)),
+                                                    ),
+                                                    rgb(STEAM_BLUE),
+                                                ));
+                                            }
+
+                                            let vy0 = y0.min(y1);
+                                            let vy1 = y0.max(y1);
+                                            if vy1 - vy0 > 0.5 {
+                                                window.paint_quad(fill(
+                                                    Bounds::from_corners(
+                                                        point(px(x1 - 1.0), px(vy0)),
+                                                        point(px(x1 + 1.0), px(vy1)),
+                                                    ),
+                                                    rgb(STEAM_BLUE),
+                                                ));
+                                            }
+                                        }
+
+                                        // Record marker (gold square dot)
+                                        for &(ts, c, is_rec) in &pts_for_canvas {
+                                            if is_rec {
+                                                let rx = map_x(ts);
+                                                let ry = map_y(c);
+                                                window.paint_quad(fill(
+                                                    Bounds::from_corners(
+                                                        point(px(rx - 4.0), px(ry - 4.0)),
+                                                        point(px(rx + 4.0), px(ry + 4.0)),
+                                                    ),
+                                                    rgb(STEAM_STAR_GOLD),
+                                                ));
+                                            }
+                                        }
+
+                                        // Current price marker (lime square dot)
+                                        if let Some(&(ts, c, _)) = pts_for_canvas.last() {
+                                            let cx_p = map_x(ts);
+                                            let cy_p = map_y(c);
+                                            window.paint_quad(fill(
+                                                Bounds::from_corners(
+                                                    point(px(cx_p - 4.0), px(cy_p - 4.0)),
+                                                    point(px(cx_p + 4.0), px(cy_p + 4.0)),
+                                                ),
+                                                rgb(STEAM_SALE_LIME),
+                                            ));
+                                        }
+
+                                        // Interactive hover crosshair + active dot
+                                        if let Some((h_ts, h_cents)) = hover_for_canvas {
+                                            let hx = map_x(h_ts);
+                                            let hy = map_y(h_cents);
+                                            window.paint_quad(fill(
+                                                Bounds::from_corners(
+                                                    point(px(hx), px(top)),
+                                                    point(px(hx + 1.0), px(top + h)),
+                                                ),
+                                                rgba(0xffffff44),
+                                            ));
+                                            window.paint_quad(fill(
+                                                Bounds::from_corners(
+                                                    point(px(hx - 4.5), px(hy - 4.5)),
+                                                    point(px(hx + 4.5), px(hy + 4.5)),
+                                                ),
+                                                rgb(STEAM_TEXT),
+                                            ));
+                                        }
+                                    },
+                                )
+                                .w_full()
+                                .h_full(),
+                            ),
+                    ),
+            )
+            // X-axis dates + Legend
+            .child(
+                div()
+                    .w_full()
+                    .pl(px(74.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(STEAM_TEXT_MUTED))
+                            .child(left_date),
+                    )
+                    .when_some(record_date, |row, d| {
+                        row.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(STEAM_STAR_GOLD))
+                                .child(d),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(STEAM_TEXT_MUTED))
+                            .child(right_date),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(div().w(px(10.0)).h(px(2.0)).bg(rgb(STEAM_BLUE)))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(leg_steam),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(div().w(px(7.0)).h(px(7.0)).bg(rgb(STEAM_STAR_GOLD)))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(leg_record),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(div().w(px(7.0)).h(px(7.0)).bg(rgb(STEAM_SALE_LIME)))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(STEAM_TEXT_MUTED))
+                                    .child(leg_now),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Rebuilt Game Detail Popup — clean, sharp Steam-native layout with interactive SteamDB-style price chart.
+    fn render_game_detail_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(appid) = self.detail_modal_appid else {
+            return deferred(div()).with_priority(10);
+        };
+        let Some(game) = self.state.games.iter().find(|g| g.appid == appid) else {
+            return deferred(div()).with_priority(10);
+        };
+
+        let lang = self.lang();
+        let currency = self.currency();
+        let usd_rate = self.state.usd_to_brl;
+        let is_fav = game.is_favorite;
+        let is_planned = self.planned_appids.contains(&appid);
+        let is_new_record = game.price.is_new_historical_record(usd_rate);
+        let is_best_ever = game.price.is_at_historical_low(usd_rate);
+        let verdict = game.purchase_verdict(usd_rate);
+        let hist_low = game.price.display_historical_low(currency, usd_rate);
+        let ext_deal = game
+            .price
+            .cheaper_external_deal(usd_rate)
+            .map(|(s, c, d)| (s.to_string(), c, currency.format_cents(c), d.to_string()));
+
+        let (
+            lbl_chart,
+            lbl_record,
+            lbl_no_record,
+            lbl_verdict,
+            lbl_no_sale,
+            btn_fav,
+            btn_cart_add,
+            btn_cart_in,
+            btn_open_steam,
+        ) = match lang {
+            AppLanguage::PtBr => (
+                "HISTÓRICO DE PREÇOS",
+                "RECORDE HISTÓRICO",
+                "Sem registro",
+                "VEREDITO",
+                "Fora de promoção — aguarde uma Steam Sale.",
+                if is_fav { "Favoritado" } else { "Favoritar" },
+                "Adicionar ao carrinho",
+                "No carrinho ✓",
+                "Abrir na Steam",
+            ),
+            AppLanguage::EsEs => (
+                "HISTORIAL DE PRECIOS",
+                "RÉCORD HISTÓRICO",
+                "Sin registro",
+                "VEREDICTO",
+                "Sin oferta — espera a la próxima rebaja.",
+                "Favorito",
+                "Añadir al Carrito",
+                "En el Carrito ✓",
+                "Abrir en Steam",
+            ),
+            AppLanguage::JaJp => (
+                "価格履歴グラフ",
+                "過去最安値",
+                "データなし",
+                "買い時判定",
+                "現在セール対象外です。",
+                if is_fav { "お気に入り済" } else { "お気に入り" },
+                "カートに追加",
+                "カート内 ✓",
+                "Steamで開く",
+            ),
+            _ => (
+                "PRICE HISTORY",
+                "ALL-TIME LOW",
+                "No record",
+                "VERDICT",
+                "Not on sale — wait for the next Steam Sale.",
+                if is_fav { "Favorited" } else { "Favorite" },
+                "Add to Cart",
+                "In Cart ✓",
+                "Open in Steam",
+            ),
+        };
+
+        let accent_color = if is_new_record {
+            rgb(STEAM_STAR_GOLD)
+        } else if is_best_ever {
+            rgb(STEAM_BLUE)
+        } else {
+            rgb(STEAM_BLUE_BTN)
+        };
+
+        let (v_bg, v_fg, v_label, v_desc) = match verdict {
+            Some(v @ PurchaseVerdict::BuyNow) => (
+                rgba(0x10d99626),
+                rgb(STEAM_TARGET_MINT),
+                Some(v.label(lang)),
+                v.description(lang, game.price.historical_max_discount),
+            ),
+            Some(v @ PurchaseVerdict::GoodDeal) => (
+                rgba(0x66c0f422),
+                rgb(STEAM_BLUE),
+                Some(v.label(lang)),
+                v.description(lang, game.price.historical_max_discount),
+            ),
+            Some(v @ PurchaseVerdict::Wait) => (
+                rgba(0xf5c51822),
+                rgb(STEAM_STAR_GOLD),
+                Some(v.label(lang)),
+                v.description(lang, game.price.historical_max_discount),
+            ),
+            None => (
+                rgba(0x00000000),
+                rgb(STEAM_TEXT_MUTED),
+                None,
+                lbl_no_sale.to_string(),
+            ),
+        };
+
+        deferred(
+            div()
+                .id("detail-modal-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x0a0d12d8))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(Self::on_close_detail_modal))
+                .child(
+                    div()
+                        .id("detail-modal-dialog")
+                        .w(px(600.0))
+                        .max_h(relative(0.90))
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(STEAM_BG))
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_click(|_ev, _w, cx| cx.stop_propagation())
+                        .child(div().w_full().h(px(3.0)).flex_shrink_0().bg(accent_color))
+                        // Hero Header: Cover + Title + Verdict + Close
+                        .child(
+                            div()
+                                .w_full()
+                                .p(px(18.0))
+                                .flex_shrink_0()
+                                .bg(rgb(STEAM_TOPBAR))
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(16.0))
+                                .child(if let Some(ref path) = game.cover_path {
+                                    div()
+                                        .w(px(200.0))
+                                        .h(px(94.0))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .bg(rgb(STEAM_INPUT_BG))
+                                        .child(
+                                            img(path.clone())
+                                                .w(px(200.0))
+                                                .h(px(94.0))
+                                                .object_fit(ObjectFit::Cover),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .w(px(200.0))
+                                        .h(px(94.0))
+                                        .flex_shrink_0()
+                                        .bg(rgb(STEAM_INPUT_BG))
+                                        .into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(px(94.0))
+                                        .flex()
+                                        .flex_col()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_start()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_base()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(STEAM_TEXT))
+                                                        .child(game.display_name()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-close-detail-modal")
+                                                        .w(px(26.0))
+                                                        .h(px(26.0))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .hover(|s| {
+                                                            s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                                                .text_color(rgb(STEAM_TEXT))
+                                                        })
+                                                        .cursor_pointer()
+                                                        .text_sm()
+                                                        .text_color(rgb(STEAM_TEXT_MUTED))
+                                                        .on_click(cx.listener(
+                                                            Self::on_close_detail_modal,
+                                                        ))
+                                                        .child("×"),
+                                                ),
+                                        )
+                                        // Price + Primary Steam CTA right in Hero
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(10.0))
+                                                .child(Self::render_steam_price_box(
+                                                    game, lang, currency, usd_rate,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id("detail-btn-open-steam")
+                                                        .h(px(36.0))
+                                                        .px(px(14.0))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(7.0))
+                                                        .bg(rgb(STEAM_BLUE_BTN))
+                                                        .hover(|s| {
+                                                            s.bg(rgb(STEAM_BLUE_BTN_HOVER))
+                                                        })
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(STEAM_TEXT))
+                                                        .on_click(cx.listener(
+                                                            move |this, _ev, _w, cx| {
+                                                                this.open_game_in_steam(appid, cx);
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/steam.svg")
+                                                                .size(px(14.0))
+                                                                .text_color(rgb(STEAM_TEXT)),
+                                                        )
+                                                        .child(btn_open_steam),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        // Scrollable Body
+                        .child(
+                            div()
+                                .id("detail-modal-body-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p(px(18.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(16.0))
+                                // Cheaper Official Store highlight bar (when available)
+                                .when_some(
+                                    ext_deal,
+                                    |body, (store, ext_cents, ext_price_str, deal_id)| {
+                                        let diff_str = game
+                                            .price
+                                            .current_cents
+                                            .filter(|&sc| sc > ext_cents)
+                                            .map(|sc| currency.format_cents(sc - ext_cents));
+                                        body.child(
+                                            div()
+                                                .w_full()
+                                                .px(px(14.0))
+                                                .py(px(10.0))
+                                                .bg(rgb(0x122925))
+                                                .border_l(px(3.0))
+                                                .border_color(rgb(STEAM_TARGET_MINT))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(rgb(STEAM_TARGET_MINT))
+                                                                .child(format!(
+                                                                    "{} ~{}",
+                                                                    store, ext_price_str
+                                                                )),
+                                                        )
+                                                        .when_some(diff_str, |col, diff| {
+                                                            col.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(STEAM_TEXT_SEC))
+                                                                    .child(format!(
+                                                                        "-{} vs Steam",
+                                                                        diff
+                                                                    )),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("detail-open-ext-store")
+                                                        .h(px(30.0))
+                                                        .px(px(12.0))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .bg(rgb(STEAM_TARGET_MINT))
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(0x0b1f1a))
+                                                        .on_click(move |_ev, _w, cx| {
+                                                            cx.stop_propagation();
+                                                            cx.open_url(&format!(
+                                                                "https://www.cheapshark.com/redirect?dealID={}",
+                                                                deal_id
+                                                            ));
+                                                        })
+                                                        .child(format!("↗ {}", store)),
+                                                ),
+                                        )
+                                    },
+                                )
+                                // SteamDB-style Price History Chart
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                .child(lbl_chart),
+                                        )
+                                        .child(self.render_price_history_chart(game, cx)),
+                                )
+                                // Clean 2-column metrics strip (Record | Verdict)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .p(px(14.0))
+                                        .bg(rgb(0x223346))
+                                        .flex()
+                                        .flex_row()
+                                        .items_start()
+                                        .gap(px(16.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(STEAM_TEXT_MUTED))
+                                                        .child(lbl_record),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(if is_new_record {
+                                                            rgb(STEAM_STAR_GOLD)
+                                                        } else if is_best_ever {
+                                                            rgb(STEAM_BLUE)
+                                                        } else {
+                                                            rgb(STEAM_TEXT)
+                                                        })
+                                                        .child(hist_low.unwrap_or_else(|| {
+                                                            lbl_no_record.to_string()
+                                                        })),
+                                                ),
+                                        )
+                                        .child(div().w(px(1.0)).h(px(40.0)).bg(rgb(0x314a63)))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                                .child(lbl_verdict),
+                                                        )
+                                                        .when_some(v_label, |row, lbl| {
+                                                            row.child(
+                                                                div()
+                                                                    .px(px(6.0))
+                                                                    .py(px(1.0))
+                                                                    .bg(v_bg)
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::BOLD)
+                                                                    .text_color(v_fg)
+                                                                    .child(lbl),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(STEAM_TEXT_SEC))
+                                                        .child(v_desc),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        // Clean Flat Steam Footer Actions
+                        .child(
+                            div()
+                                .px(px(18.0))
+                                .py(px(12.0))
+                                .flex_shrink_0()
+                                .bg(rgb(STEAM_TOPBAR))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("detail-btn-fav")
+                                                .h(px(32.0))
+                                                .px(px(12.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .bg(if is_fav {
+                                                    rgba(0xf5c51824)
+                                                } else {
+                                                    rgb(STEAM_BTN_SEC)
+                                                })
+                                                .hover(|s| s.bg(rgb(STEAM_BTN_SEC_HOVER)))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_fav {
+                                                    rgb(STEAM_STAR_GOLD)
+                                                } else {
+                                                    rgb(STEAM_TEXT_SEC)
+                                                })
+                                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                    this.toggle_favorite(appid, cx);
+                                                }))
+                                                .child(if is_fav { "★" } else { "☆" })
+                                                .child(btn_fav),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("detail-btn-cart")
+                                        .h(px(32.0))
+                                        .px(px(14.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .bg(if is_planned {
+                                            rgb(STEAM_GREEN_BTN)
+                                        } else {
+                                            rgb(STEAM_BTN_SEC)
+                                        })
+                                        .hover(|s| {
+                                            if is_planned {
+                                                s.bg(rgb(STEAM_GREEN_BTN_HOVER))
+                                            } else {
+                                                s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if is_planned {
+                                            rgb(0xd2efa9)
+                                        } else {
+                                            rgb(STEAM_TEXT)
+                                        })
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.toggle_planned_game(appid, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/cart.svg")
+                                                .size(px(13.0))
+                                                .text_color(if is_planned {
+                                                    rgb(STEAM_SALE_LIME)
+                                                } else {
+                                                    rgb(STEAM_TEXT)
+                                                }),
+                                        )
+                                        .child(if is_planned {
+                                            btn_cart_in
+                                        } else {
+                                            btn_cart_add
+                                        }),
+                                ),
+                        )
+                        .with_animation(
+                            "detail-modal-enter",
+                            Animation::new(Duration::from_millis(160)),
+                            |el, delta| el.opacity(delta),
+                        ),
+                )
+                .with_animation(
+                    "detail-backdrop-enter",
+                    Animation::new(Duration::from_millis(140)),
+                    |el, delta| el.opacity(delta),
+                ),
+        )
+        .with_priority(10)
+    }
 }
 
 impl Render for WishlistApp {
@@ -7721,6 +10843,7 @@ impl Render for WishlistApp {
         let usd_rate = self.state.usd_to_brl;
 
         let search_query = self.list_filter_input.value.trim().to_lowercase();
+        let max_budget_cents = parse_price_to_cents(&self.budget_input.value, self.currency());
 
         let mut filtered_games: Vec<WishlistGame> = self
             .state
@@ -7736,6 +10859,20 @@ impl Render for WishlistApp {
                 FilterMode::ExcellentDiscount75 => g.price.discount_percent >= 75,
                 FilterMode::ManualOnly => g.source == GameSource::Manual,
                 FilterMode::FreeOnly => g.price.is_free,
+            })
+            .filter(|g| {
+                if let Some(budget) = max_budget_cents {
+                    if g.price.is_free {
+                        true
+                    } else {
+                        g.price
+                            .current_cents
+                            .map(|c| c <= budget)
+                            .unwrap_or(false)
+                    }
+                } else {
+                    true
+                }
             })
             .filter(|g| {
                 if search_query.is_empty() {
@@ -7916,15 +11053,74 @@ impl Render for WishlistApp {
             .flex_col()
             .bg(rgb(STEAM_BG))
             .text_color(rgb(STEAM_TEXT_SEC))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, window, cx| {
+                    window.blur();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _w, cx| {
+                if let Some((start_mouse_y, start_scroll_y)) = this.vscroll_drag {
+                    let cur_bounds = this.main_scroll.bounds();
+                    let max_y: f32 = this.main_scroll.max_offset().height.into();
+                    let view_h: f32 = cur_bounds.size.height.into();
+                    if max_y > 1.0 && view_h > 20.0 {
+                        let track_h = (view_h - 8.0).max(20.0);
+                        let thumb_h = ((view_h / (view_h + max_y)) * track_h).clamp(32.0, track_h);
+                        let travel = (track_h - thumb_h).max(1.0);
+                        let delta_mouse = f32::from(ev.position.y) - start_mouse_y;
+                        let next_y = (start_scroll_y + (delta_mouse / travel) * max_y).clamp(0.0, max_y);
+                        let cur_off = this.main_scroll.offset();
+                        this.main_scroll.set_offset(point(cur_off.x, px(-next_y)));
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    if this.vscroll_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    if this.vscroll_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_header(window, cx))
             .child(
                 div()
-                    .id("wishlist-scroll-area")
                     .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .p(px(18.0))
-                    .child(body_content),
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("wishlist-scroll-area")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.main_scroll)
+                            .on_scroll_wheel(cx.listener(|_this, _ev, _w, cx| {
+                                cx.notify();
+                            }))
+                            .p(px(18.0))
+                            .child(match self.active_page {
+                                ActivePage::Waitlist => body_content,
+                                ActivePage::Cart => self.render_cart_page(cx).into_any_element(),
+                                ActivePage::Settings => self.render_settings_page(cx).into_any_element(),
+                            }),
+                    )
+                    .child(self.render_vertical_scrollbar(cx)),
             )
             .when(has_open_dropdown, |el| {
                 el.child(
@@ -7952,14 +11148,17 @@ impl Render for WishlistApp {
             .when(self.show_steam_modal, |el| {
                 el.child(self.render_steam_modal(window, cx))
             })
-            .when(self.show_settings_modal, |el| {
-                el.child(self.render_settings_modal(window, cx))
-            })
             .when(self.show_clear_modal, |el| {
                 el.child(self.render_clear_modal(cx))
             })
             .when(self.show_welcome_modal, |el| {
                 el.child(self.render_welcome_modal(cx))
+            })
+            .when(self.show_update_modal, |el| {
+                el.child(self.render_update_modal(cx))
+            })
+            .when(self.detail_modal_appid.is_some(), |el| {
+                el.child(self.render_game_detail_modal(cx))
             })
             .when(self.pending_remove_game.is_some(), |el| {
                 el.child(self.render_remove_synced_modal(cx))

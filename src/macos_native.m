@@ -175,3 +175,25 @@ void waitlist_macos_set_dock_icon_visible(int visible) {
         }
     });
 }
+
+/// Detects if macOS launched this app automatically as a Login Item (via SMAppService).
+/// Checks the official AppleEvent `keyAEPropData` ('prdt') == `keyAELaunchedAsLogInItem` ('lgit').
+int waitlist_macos_launched_at_login(void) {
+    @autoreleasepool {
+        @try {
+            NSAppleEventDescriptor *event =
+                [[NSAppleEventManager sharedAppleEventManager] currentAppleEvent];
+            if (event == nil) {
+                return 0;
+            }
+            // keyAEPropData = 'prdt' (0x70726474), keyAELaunchedAsLogInItem = 'lgit' (0x6C676974)
+            NSAppleEventDescriptor *prop = [event paramDescriptorForKeyword:0x70726474];
+            if (prop != nil && [prop enumCodeValue] == 0x6C676974) {
+                return 1;
+            }
+        } @catch (NSException *exception) {
+            (void)exception;
+        }
+        return 0;
+    }
+}

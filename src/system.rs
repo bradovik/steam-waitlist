@@ -10,6 +10,24 @@ extern "C" {
     ) -> std::os::raw::c_int;
     fn waitlist_macos_set_launch_at_login(enabled: std::os::raw::c_int) -> std::os::raw::c_int;
     fn waitlist_macos_set_dock_icon_visible(visible: std::os::raw::c_int);
+    fn waitlist_macos_launched_at_login() -> std::os::raw::c_int;
+}
+
+/// Returns true when the app was started automatically on OS login:
+/// - CLI flag `--autostart` (Windows Registry, Linux XDG Autostart, macOS LaunchAgent fallback)
+/// - macOS Login Item AppleEvent (`keyAELaunchedAsLogInItem`) for `SMAppService`
+pub fn was_launched_at_login() -> bool {
+    if std::env::args().any(|a| a == "--autostart" || a == "--minimized") {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return unsafe { waitlist_macos_launched_at_login() == 1 };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 /// Shows or hides the macOS Dock icon (Accessory vs Regular activation policy).
@@ -129,6 +147,7 @@ pub fn set_launch_at_login(enabled: bool) -> Result<()> {
     <key>ProgramArguments</key>
     <array>
         <string>{}</string>
+        <string>--autostart</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -151,7 +170,7 @@ pub fn set_launch_at_login(enabled: bool) -> Result<()> {
             std::env::current_exe().context("Falha ao localizar executável do Waitlist")?;
         const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         if enabled {
-            let exe_str = format!("\"{}\"", exe_path.to_string_lossy());
+            let exe_str = format!("\"{}\" --autostart", exe_path.to_string_lossy());
             let status = Command::new("reg")
                 .args(["add", RUN_KEY, "/v", "Waitlist", "/t", "REG_SZ", "/d", &exe_str, "/f"])
                 .status()
@@ -181,7 +200,7 @@ pub fn set_launch_at_login(enabled: bool) -> Result<()> {
             std::fs::create_dir_all(&autostart_dir)
                 .context("Falha ao criar diretório ~/.config/autostart")?;
             let desktop_content = format!(
-                "[Desktop Entry]\nType=Application\nName=Waitlist\nComment=Steam wishlist & price drop tracker\nExec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+                "[Desktop Entry]\nType=Application\nName=Waitlist\nComment=Steam wishlist & price drop tracker\nExec=\"{}\" --autostart\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
                 exe_path.to_string_lossy()
             );
             std::fs::write(&desktop_path, desktop_content)

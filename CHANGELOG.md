@@ -2,6 +2,26 @@
 
 All notable changes to **Waitlist** are documented in this file.
 
+## [v0.2.0] - 2026-12-25
+
+### Added
+- **Dedicated Shopping Cart & Sale Planner Page:** compact 1-game-per-row Steam-style table with Full value, To pay, Total savings, budget status, purchase verdicts (`BUY` / `GOOD` / `WAIT`), cheaper official store buttons, 1:1 Steam launch icons, ping-pong marquee titles, and click-to-strike rows to mark purchased games.
+- **Game Details Popup with Interactive Price History Chart:** clicking any game card opens a Steam-native popup featuring an interactive SteamDB-style step-line price chart (hover for exact date, price, and discount), purchase verdict explanation, all-time low, and official store comparison.
+- **Official Store Price Comparison:** automatically displays authorized external store deals (Nuuvem, Fanatical, GreenManGaming, Humble Store, GOG, Epic, Gamesplanet, etc.) when at least 5% cheaper than Steam — with zero extra API calls.
+- **Budget Filter with Automatic Currency Formatting:** filter your wishlist by maximum budget using an ATM-style currency mask adapted to the active currency.
+- **Independent Language & Currency Selectors:** choose UI language (`PT`, `EN`, `ES`, `JA`) independently from Steam Store currency (`BRL`, `USD`, `EUR`, `GBP`, `JPY`).
+- **Automatic Update Checker:** checks GitHub Releases on startup with an optional update popup and a saved "Update now" button in Settings.
+- **Silent Startup on OS Login:** automatically starts minimized to the Menu Bar / System Tray when launched at login, respecting macOS Hide Dock Icon.
+- **Visible Draggable Vertical Scrollbar** and **Steam-standard Minimum Window Size (`900×620`)**.
+
+### Changed
+- Converted **Settings** from a modal into a dedicated in-app page and moved **Import / Export JSON Backup** from the header into **Settings -> Data**.
+- Integrated the auto-refresh interval selector directly into the **Refresh** split button (`[ REFRESH | 5m ]`).
+- Refined the entire UI to match Steam's authentic sharp-cornered flat design, status-colored price blocks (gold for New Record, blue for Best Price, green for regular sales), larger borderless card action buttons (`28×28`), crisp vector search icon, and streamlined header counter.
+- Fixed clicking outside text inputs to properly blur focus.
+
+---
+
 ## [v0.1.4] - 2026-12-25
 
 ### Added
