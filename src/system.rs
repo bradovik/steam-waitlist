@@ -1,17 +1,49 @@
 use anyhow::{Context, Result};
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn waitlist_macos_request_notification_permission();
+    fn waitlist_macos_send_notification(
+        title_utf8: *const std::os::raw::c_char,
+        body_utf8: *const std::os::raw::c_char,
+    ) -> std::os::raw::c_int;
+    fn waitlist_macos_set_launch_at_login(enabled: std::os::raw::c_int) -> std::os::raw::c_int;
+}
+
+/// Proactively requests OS notification permission when the user enables notifications.
+pub fn request_notification_permission() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        waitlist_macos_request_notification_permission();
+    }
+}
+
 /// Sends a native OS desktop notification across macOS, Windows, and Linux.
+/// - macOS: uses Apple's official `UNUserNotificationCenter` (falls back to `osascript` only when
+///   running outside a `.app` bundle, e.g. `cargo run`).
 pub fn send_notification(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
-        let esc_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-        let esc_body = body.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\" sound name \"Glass\"",
-            esc_body, esc_title
-        );
-        let _ = Command::new("osascript").args(["-e", &script]).spawn();
+        let dispatched = match (
+            std::ffi::CString::new(title),
+            std::ffi::CString::new(body),
+        ) {
+            (Ok(c_title), Ok(c_body)) => unsafe {
+                waitlist_macos_send_notification(c_title.as_ptr(), c_body.as_ptr()) == 1
+            },
+            _ => false,
+        };
+
+        if !dispatched {
+            let esc_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+            let esc_body = body.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"{}\" sound name \"Glass\"",
+                esc_body, esc_title
+            );
+            let _ = Command::new("osascript").args(["-e", &script]).spawn();
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -43,14 +75,25 @@ pub fn send_notification(title: &str, body: &str) {
 }
 
 /// Enables or disables starting Waitlist automatically on system login.
-/// - macOS: manages `~/Library/LaunchAgents/com.waitlist.app.plist`
+/// - macOS: uses Apple's official `SMAppService.mainAppService` (macOS 13+, falls back to
+///   `~/Library/LaunchAgents/com.waitlist.app.plist` only outside a `.app` bundle or on macOS < 13)
 /// - Windows: manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Waitlist`
 /// - Linux: manages `~/.config/autostart/waitlist.desktop` (XDG Autostart)
 pub fn set_launch_at_login(enabled: bool) -> Result<()> {
-    let exe_path = std::env::current_exe().context("Falha ao localizar executável do Waitlist")?;
-
     #[cfg(target_os = "macos")]
     {
+        let res = unsafe { waitlist_macos_set_launch_at_login(if enabled { 1 } else { 0 }) };
+        if res == 1 {
+            return Ok(());
+        } else if res < 0 {
+            anyhow::bail!(
+                "Não foi possível alterar inicialização automática via SMAppService. Verifique em Ajustes do Sistema → Geral → Itens de Início."
+            );
+        }
+
+        // Fallback for `cargo run` (no .app bundle) or macOS < 13
+        let exe_path =
+            std::env::current_exe().context("Falha ao localizar executável do Waitlist")?;
         let home = directories::UserDirs::new()
             .map(|u| u.home_dir().to_path_buf())
             .context("Falha ao localizar diretório Home do usuário")?;
@@ -89,6 +132,8 @@ pub fn set_launch_at_login(enabled: bool) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
+        let exe_path =
+            std::env::current_exe().context("Falha ao localizar executável do Waitlist")?;
         const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         if enabled {
             let exe_str = format!("\"{}\"", exe_path.to_string_lossy());
@@ -109,6 +154,8 @@ pub fn set_launch_at_login(enabled: bool) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
+        let exe_path =
+            std::env::current_exe().context("Falha ao localizar executável do Waitlist")?;
         let config_dir = directories::BaseDirs::new()
             .map(|b| b.config_dir().to_path_buf())
             .context("Falha ao localizar ~/.config")?;
@@ -125,15 +172,14 @@ pub fn set_launch_at_login(enabled: bool) -> Result<()> {
             std::fs::write(&desktop_path, desktop_content)
                 .context("Falha ao gravar ~/.config/autostart/waitlist.desktop")?;
         } else if desktop_path.exists() {
-            std::fs::remove_file(&desktop_path)
-                .context("Falha ao remover ~/.config/autostart/waitlist.desktop")?;
+            std::fs::remove_file(&desktop_path).context("Falha ao remover ~/.config/autostart/waitlist.desktop")?;
         }
         Ok(())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = (enabled, exe_path);
+        let _ = enabled;
         Ok(())
     }
 }

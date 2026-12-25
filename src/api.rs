@@ -2,10 +2,45 @@ use crate::models::{AppLanguage, PriceInfo};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::io::Read;
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const USER_AGENT: &str = "Waitlist/0.1 (Rust; GPUI)";
+const STEAM_ID64_BASE: u64 = 76561197960265728;
+
+fn url_decode_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 fn url_encode_query(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 3);
@@ -409,8 +444,48 @@ struct CheapSharkCheapestEver {
     date: i64,
 }
 
+/// Calls a CheapShark JSON endpoint with automatic backoff/retry on HTTP 429 (rate limit)
+/// or transient network errors. Returns `Err` if rate-limited/network failed after retries
+/// so callers know whether to retry later vs apply a 24h cooldown.
+fn cheapshark_get_json<T: serde::de::DeserializeOwned>(
+    agent: &ureq::Agent,
+    url: &str,
+) -> Result<T> {
+    let mut last_err = anyhow!("Falha ao consultar CheapShark");
+    for attempt in 0..3u64 {
+        match agent.get(url).call() {
+            Ok(resp) => {
+                return resp
+                    .into_json::<T>()
+                    .context("JSON inválido retornado pela CheapShark");
+            }
+            Err(ureq::Error::Status(429, resp)) => {
+                let wait_secs = resp
+                    .header("Retry-After")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|s| s.clamp(1, 10))
+                    .unwrap_or_else(|| 2 * (attempt + 1));
+                last_err = anyhow!("CheapShark rate limit (429)");
+                std::thread::sleep(Duration::from_secs(wait_secs));
+            }
+            Err(ureq::Error::Status(code, _)) if code >= 500 => {
+                last_err = anyhow!("CheapShark erro HTTP {}", code);
+                std::thread::sleep(Duration::from_millis(800 * (attempt + 1)));
+            }
+            Err(ureq::Error::Transport(err)) => {
+                last_err = anyhow!("CheapShark erro de rede: {}", err);
+                std::thread::sleep(Duration::from_millis(800 * (attempt + 1)));
+            }
+            Err(err) => return Err(anyhow!("CheapShark erro: {}", err)),
+        }
+    }
+    Err(last_err)
+}
+
 /// Fetches historical low price from the free CheapShark API
-/// (by Steam AppID, then falling back to cleaned title without ™/®/©).
+/// (by Steam AppID, then falling back to cleaned title without ™/®/©),
+/// with automatic retry on HTTP 429 rate-limits.
+/// Returns `Ok(None)` only when CheapShark responded cleanly with no match.
 pub fn fetch_historical_low(appid: u64, game_title: Option<&str>) -> Result<Option<HistoricalLowInfo>> {
     let agent = http_agent();
     let search_url = format!(
@@ -418,12 +493,7 @@ pub fn fetch_historical_low(appid: u64, game_title: Option<&str>) -> Result<Opti
         appid
     );
 
-    let mut items: Vec<CheapSharkSearchItem> = agent
-        .get(&search_url)
-        .call()
-        .ok()
-        .and_then(|r| r.into_json().ok())
-        .unwrap_or_default();
+    let mut items: Vec<CheapSharkSearchItem> = cheapshark_get_json(&agent, &search_url)?;
 
     // Fallback: search by cleaned title (stripping ™ / ® / ©) on CheapShark
     if items.is_empty() {
@@ -434,12 +504,7 @@ pub fn fetch_historical_low(appid: u64, game_title: Option<&str>) -> Result<Opti
                     "https://www.cheapshark.com/api/1.0/games?title={}&exact=1&limit=3",
                     url_encode_query(&cleaned)
                 );
-                items = agent
-                    .get(&title_url)
-                    .call()
-                    .ok()
-                    .and_then(|r| r.into_json().ok())
-                    .unwrap_or_default();
+                items = cheapshark_get_json(&agent, &title_url)?;
             }
         }
     }
@@ -450,32 +515,29 @@ pub fn fetch_historical_low(appid: u64, game_title: Option<&str>) -> Result<Opti
 
     if let Some(game_id) = first.game_id {
         let detail_url = format!("https://www.cheapshark.com/api/1.0/games?id={}", game_id);
-        if let Ok(resp) = agent.get(&detail_url).call() {
-            if let Ok(detail) = resp.into_json::<CheapSharkGameLookup>() {
-                if let Some(ever) = detail.cheapest_price_ever {
-                    if let Ok(price_usd) = ever.price.parse::<f64>() {
-                        let retail_usd = detail
-                            .deals
-                            .iter()
-                            .filter_map(|d| d.retail_price.as_deref()?.parse::<f64>().ok())
-                            .find(|&p| p > 0.0);
+        let detail: CheapSharkGameLookup = cheapshark_get_json(&agent, &detail_url)?;
+        if let Some(ever) = detail.cheapest_price_ever {
+            if let Ok(price_usd) = ever.price.parse::<f64>() {
+                let retail_usd = detail
+                    .deals
+                    .iter()
+                    .filter_map(|d| d.retail_price.as_deref()?.parse::<f64>().ok())
+                    .find(|&p| p > 0.0);
 
-                        let max_discount_percent = retail_usd.and_then(|retail| {
-                            if retail > 0.0 && price_usd <= retail {
-                                let pct = ((1.0 - (price_usd / retail)) * 100.0).round() as u32;
-                                Some(pct.min(100))
-                            } else {
-                                None
-                            }
-                        });
-
-                        return Ok(Some(HistoricalLowInfo {
-                            price_usd: Some(price_usd),
-                            max_discount_percent,
-                            date: Some(ever.date),
-                        }));
+                let max_discount_percent = retail_usd.and_then(|retail| {
+                    if retail > 0.0 && price_usd <= retail {
+                        let pct = ((1.0 - (price_usd / retail)) * 100.0).round() as u32;
+                        Some(pct.min(100))
+                    } else {
+                        None
                     }
-                }
+                });
+
+                return Ok(Some(HistoricalLowInfo {
+                    price_usd: Some(price_usd),
+                    max_discount_percent,
+                    date: Some(ever.date),
+                }));
             }
         }
     }
@@ -520,4 +582,302 @@ pub fn fetch_usd_exchange_rate(lang: AppLanguage) -> Option<f64> {
         .ok()?;
     let parsed: ExchangeRateResponse = resp.into_json().ok()?;
     parsed.rates?.get(lang.currency_code()).copied()
+}
+
+#[derive(Debug, Clone)]
+pub struct SteamProfileInfo {
+    pub persona_name: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MiniProfileResponse {
+    #[serde(default)]
+    persona_name: Option<String>,
+    #[serde(default)]
+    avatar_url: Option<String>,
+}
+
+/// Best-effort fetch of public Steam persona name and avatar URL via Steam's
+/// `miniprofile/<account_id>/json` endpoint (no API key required).
+pub fn fetch_steam_profile(steam_id64: &str) -> Option<SteamProfileInfo> {
+    let id_num: u64 = steam_id64.trim().parse().ok()?;
+    let account_id = id_num.checked_sub(STEAM_ID64_BASE)?;
+    let url = format!(
+        "https://steamcommunity.com/miniprofile/{}/json",
+        account_id
+    );
+
+    let agent = http_agent();
+    let resp: MiniProfileResponse = agent.get(&url).call().ok()?.into_json().ok()?;
+
+    let persona_name = resp
+        .persona_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let avatar_url = resp
+        .avatar_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if persona_name.is_none() && avatar_url.is_none() {
+        return None;
+    }
+
+    Some(SteamProfileInfo {
+        persona_name,
+        avatar_url,
+    })
+}
+
+/// Localhost callback session for Steam OpenID 2.0 ("Sign in through Steam").
+pub struct SteamOpenIdSession {
+    listener: TcpListener,
+    pub auth_url: String,
+}
+
+impl SteamOpenIdSession {
+    pub fn start() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .context("Falha ao abrir porta local para login da Steam")?;
+        let port = listener
+            .local_addr()
+            .context("Falha ao obter porta local")?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .context("Falha ao configurar socket local")?;
+
+        let return_to = format!("http://127.0.0.1:{}/callback", port);
+        let realm = format!("http://127.0.0.1:{}/", port);
+        let ns = "http://specs.openid.net/auth/2.0";
+        let id_select = "http://specs.openid.net/auth/2.0/identifier_select";
+
+        let auth_url = format!(
+            "https://steamcommunity.com/openid/login?openid.ns={}&openid.mode=checkid_setup&openid.return_to={}&openid.realm={}&openid.identity={}&openid.claimed_id={}",
+            url_encode_query(ns),
+            url_encode_query(&return_to),
+            url_encode_query(&realm),
+            url_encode_query(id_select),
+            url_encode_query(id_select),
+        );
+
+        Ok(Self { listener, auth_url })
+    }
+
+    /// Waits for Steam's browser redirect to `127.0.0.1:<port>/callback`, verifies the OpenID 2.0
+    /// signature directly with Steam (`check_authentication`), and returns the verified SteamID64.
+    pub fn wait_for_callback(
+        self,
+        lang: AppLanguage,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<String> {
+        let started = Instant::now();
+        let timeout = Duration::from_secs(180);
+
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(anyhow!(match lang {
+                    AppLanguage::PtBr => "Login com a Steam cancelado.",
+                    AppLanguage::EsEs => "Inicio de sesión con Steam cancelado.",
+                    AppLanguage::JaJp => "Steamログインがキャンセルされました。",
+                    _ => "Steam sign-in cancelled.",
+                }));
+            }
+
+            if started.elapsed() > timeout {
+                return Err(anyhow!(match lang {
+                    AppLanguage::PtBr => "Tempo limite excedido aguardando login da Steam.",
+                    AppLanguage::EsEs => "Tiempo de espera agotado para iniciar sesión en Steam.",
+                    AppLanguage::JaJp => "Steamログインがタイムアウトしました。",
+                    _ => "Timed out waiting for Steam sign-in.",
+                }));
+            }
+
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut buf = [0u8; 16384];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                    if !target.starts_with("/callback") {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+
+                    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                    let params: Vec<(String, String)> = query
+                        .split('&')
+                        .filter(|pair| !pair.is_empty())
+                        .map(|pair| match pair.split_once('=') {
+                            Some((k, v)) => (url_decode_component(k), url_decode_component(v)),
+                            None => (url_decode_component(pair), String::new()),
+                        })
+                        .collect();
+
+                    let get_param = |key: &str| -> Option<&str> {
+                        params
+                            .iter()
+                            .find(|(k, _)| k == key)
+                            .map(|(_, v)| v.as_str())
+                    };
+
+                    if get_param("openid.mode") != Some("id_res") {
+                        send_callback_html(&mut stream, lang, false);
+                        return Err(anyhow!(match lang {
+                            AppLanguage::PtBr => "Login com a Steam não foi concluído.",
+                            AppLanguage::EsEs => "No se completó el inicio de sesión en Steam.",
+                            AppLanguage::JaJp => "Steamログインが完了しませんでした。",
+                            _ => "Steam sign-in was not completed.",
+                        }));
+                    }
+
+                    // Verify signature directly with Steam OpenID endpoint
+                    let verify_body: String = params
+                        .iter()
+                        .filter(|(k, _)| k.starts_with("openid."))
+                        .map(|(k, v)| {
+                            let val = if k == "openid.mode" {
+                                "check_authentication"
+                            } else {
+                                v.as_str()
+                            };
+                            format!("{}={}", url_encode_query(k), url_encode_query(val))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("&");
+
+                    let agent = http_agent();
+                    let verify_text = agent
+                        .post("https://steamcommunity.com/openid/login")
+                        .set("Content-Type", "application/x-www-form-urlencoded")
+                        .send_string(&verify_body)
+                        .ok()
+                        .and_then(|r| r.into_string().ok())
+                        .unwrap_or_default();
+
+                    if !verify_text.contains("is_valid:true") {
+                        send_callback_html(&mut stream, lang, false);
+                        return Err(anyhow!(match lang {
+                            AppLanguage::PtBr => "Falha ao validar autenticação com a Steam.",
+                            AppLanguage::EsEs => "Error al validar la autenticación con Steam.",
+                            AppLanguage::JaJp => "Steam認証の検証に失敗しました。",
+                            _ => "Failed to verify Steam authentication.",
+                        }));
+                    }
+
+                    let claimed = get_param("openid.claimed_id").unwrap_or("");
+                    let raw_id = claimed
+                        .strip_prefix("https://steamcommunity.com/openid/id/")
+                        .or_else(|| claimed.strip_prefix("http://steamcommunity.com/openid/id/"))
+                        .unwrap_or("");
+
+                    match normalize_steam_id(raw_id) {
+                        Ok(steam_id) => {
+                            send_callback_html(&mut stream, lang, true);
+                            return Ok(steam_id);
+                        }
+                        Err(err) => {
+                            send_callback_html(&mut stream, lang, false);
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(err) => {
+                    return Err(err).context("Erro ao aguardar resposta da Steam");
+                }
+            }
+        }
+    }
+}
+
+fn send_callback_html(stream: &mut std::net::TcpStream, lang: AppLanguage, success: bool) {
+    let (title, body, accent) = if success {
+        match lang {
+            AppLanguage::PtBr => (
+                "Conectado ao Waitlist!",
+                "Sua conta Steam foi autenticada com sucesso. Você já pode fechar esta aba e voltar ao Waitlist.",
+                "#beee11",
+            ),
+            AppLanguage::EsEs => (
+                "¡Conectado a Waitlist!",
+                "Tu cuenta de Steam se autenticó correctamente. Ya puedes cerrar esta pestaña y volver a Waitlist.",
+                "#beee11",
+            ),
+            AppLanguage::JaJp => (
+                "Waitlistに接続しました！",
+                "Steamアカウントの認証が完了しました。このタブを閉じてWaitlistに戻ってください。",
+                "#beee11",
+            ),
+            _ => (
+                "Connected to Waitlist!",
+                "Your Steam account was verified successfully. You can close this tab and return to Waitlist.",
+                "#beee11",
+            ),
+        }
+    } else {
+        match lang {
+            AppLanguage::PtBr => (
+                "Falha no login",
+                "Não foi possível concluir o login com a Steam. Você pode fechar esta aba e tentar novamente no Waitlist.",
+                "#ff6b6b",
+            ),
+            AppLanguage::EsEs => (
+                "Error al iniciar sesión",
+                "No se pudo completar el inicio de sesión con Steam. Puedes cerrar esta pestaña e intentarlo de nuevo.",
+                "#ff6b6b",
+            ),
+            AppLanguage::JaJp => (
+                "ログインに失敗しました",
+                "Steamログインを完了できませんでした。このタブを閉じてWaitlistで再試行してください。",
+                "#ff6b6b",
+            ),
+            _ => (
+                "Sign-in failed",
+                "Could not complete Steam sign-in. You can close this tab and try again in Waitlist.",
+                "#ff6b6b",
+            ),
+        }
+    };
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Waitlist — Steam</title>
+<style>
+  body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:#1b2838; color:#c6d4df; display:flex; align-items:center; justify-content:center; height:100vh; }}
+  .card {{ background:#16202d; border:1px solid #2a475e; border-top:3px solid {accent}; border-radius:4px; padding:32px 36px; max-width:440px; text-align:center; box-shadow:0 12px 32px rgba(0,0,0,0.45); }}
+  h1 {{ margin:0 0 12px; font-size:20px; color:#fff; }}
+  p {{ margin:0; font-size:14px; line-height:1.5; color:#c6d4df; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>{title}</h1>
+    <p>{body}</p>
+  </div>
+</body>
+</html>"#
+    );
+
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
 }

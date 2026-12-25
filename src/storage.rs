@@ -58,6 +58,12 @@ impl Storage {
             }
         }
 
+        if let Some(ref path) = state.steam_avatar_path {
+            if !path.exists() {
+                state.steam_avatar_path = None;
+            }
+        }
+
         state
     }
 
@@ -89,9 +95,24 @@ impl Storage {
         Ok(path)
     }
 
+    pub fn avatar_file_path(&self, steam_id: &str) -> PathBuf {
+        self.covers_dir.join(format!("avatar_{}.jpg", steam_id))
+    }
+
+    pub fn save_avatar(&self, steam_id: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let path = self.avatar_file_path(steam_id);
+        let tmp_path = path.with_extension("jpg.tmp");
+        fs::write(&tmp_path, bytes)
+            .with_context(|| format!("Falha ao gravar avatar temporário {:?}", tmp_path))?;
+        fs::rename(&tmp_path, &path)
+            .with_context(|| format!("Falha ao salvar avatar {:?}", path))?;
+        Ok(path)
+    }
+
     /// Exports the Waitlist state to a portable JSON file (stripping machine-specific paths).
     pub fn export_to_path(&self, state: &AppState, path: &Path) -> Result<()> {
         let mut portable = state.clone();
+        portable.steam_avatar_path = None;
         for game in &mut portable.games {
             game.cover_path = None;
             if matches!(game.status, LoadStatus::Loading) {

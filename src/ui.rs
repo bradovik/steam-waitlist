@@ -8,13 +8,16 @@ use crate::text_input::TextInputState;
 use chrono::Utc;
 use directories::UserDirs;
 use gpui::{
-    deferred, div, img, prelude::*, px, relative, rgb, rgba, svg, Animation, AnimationExt,
-    ClickEvent, Context, ElementId, FocusHandle, Focusable, FontWeight, KeyDownEvent, Length,
-    MouseButton, ObjectFit, PathPromptOptions, Pixels, SharedString, Task, Window,
+    canvas, deferred, div, fill, img, point, prelude::*, px, relative, rgb, rgba, svg, Animation,
+    AnimationExt, Bounds, ClickEvent, Context, ElementId, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, Length, MouseButton, ObjectFit, PathPromptOptions, Pixels, SharedString, Task,
+    TextRun, Window,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 // Authentic Steam Desktop Client / Store Color Palette
 const STEAM_TOPBAR: u32 = 0x171a21;
@@ -161,7 +164,131 @@ struct GameFetchResult {
     appid: u64,
     details: Result<api::SteamAppDetails, String>,
     cover_path: Option<PathBuf>,
-    historical_low: Option<api::HistoricalLowInfo>,
+    /// `Ok(Some(info))` = found; `Ok(None)` = cleanly not found (apply 24h cooldown); `Err(())` = rate-limit/network error (retry next refresh)
+    historical_low: Result<Option<api::HistoricalLowInfo>, ()>,
+}
+
+fn marquee_epoch() -> &'static Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now)
+}
+
+/// Spotify-style smooth ping-pong marquee text with edge fade shadows on hidden sides.
+/// Only animates when the shaped text actually overflows its available width;
+/// when it fits, it renders statically with zero animation overhead.
+fn marquee_text(
+    text: impl Into<SharedString>,
+    font_size: Pixels,
+    line_height: Pixels,
+    weight: FontWeight,
+    color_hex: u32,
+    fade_bg_hex: u32,
+) -> impl IntoElement {
+    let text: SharedString = text.into();
+
+    div()
+        .w_full()
+        .min_w_0()
+        .h(line_height)
+        .overflow_hidden()
+        .child(
+            canvas(
+                move |bounds, window: &mut Window, _cx| {
+                    let style = window.text_style();
+                    let mut font = style.font();
+                    font.weight = weight;
+                    let run = TextRun {
+                        len: text.len(),
+                        font,
+                        color: rgb(color_hex).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped = window
+                        .text_system()
+                        .shape_line(text.clone(), font_size, &[run], None);
+                    (shaped, bounds.size.width)
+                },
+                move |bounds, (shaped, avail_w), window: &mut Window, cx| {
+                    let overflow_f32: f32 = (shaped.width - avail_w).into();
+                    let y_offset = ((bounds.size.height - line_height) / 2.0).max(px(0.0));
+                    let max_scroll = overflow_f32 + 4.0;
+
+                    let offset_f32 = if overflow_f32 > 1.5 {
+                        window.request_animation_frame();
+                        let pause_start = 2.0_f32;
+                        let pause_end = 1.8_f32;
+                        let scroll_dur = (overflow_f32 / 28.0).clamp(1.2, 12.0);
+                        let cycle = pause_start + scroll_dur + pause_end + scroll_dur;
+                        let t = marquee_epoch().elapsed().as_secs_f32() % cycle;
+
+                        let progress = if t < pause_start {
+                            0.0
+                        } else if t < pause_start + scroll_dur {
+                            let u = (t - pause_start) / scroll_dur;
+                            // Smooth sine ease-in-out
+                            0.5 - 0.5 * (u * std::f32::consts::PI).cos()
+                        } else if t < pause_start + scroll_dur + pause_end {
+                            1.0
+                        } else {
+                            let u = (t - pause_start - scroll_dur - pause_end) / scroll_dur;
+                            0.5 + 0.5 * (u * std::f32::consts::PI).cos()
+                        };
+                        max_scroll * progress
+                    } else {
+                        0.0
+                    };
+
+                    let origin = point(bounds.left() - px(offset_f32), bounds.top() + y_offset);
+                    let _ = shaped.paint(origin, line_height, window, cx);
+
+                    // Paint Spotify-style gradient fade shadows over the hidden edges
+                    if overflow_f32 > 1.5 {
+                        let steps: usize = 9;
+                        let step_w: f32 = 2.2;
+                        let fade_w = steps as f32 * step_w;
+
+                        // Right edge fade (when text is still hidden to the right)
+                        let right_strength =
+                            ((max_scroll - offset_f32) / 10.0).clamp(0.0, 1.0);
+                        if right_strength > 0.02 {
+                            for i in 0..steps {
+                                let frac = (i as f32 + 1.0) / steps as f32;
+                                let alpha = ((frac * frac) * 255.0 * right_strength)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u32;
+                                let x0 = bounds.right() - px(fade_w) + px(i as f32 * step_w);
+                                let strip = Bounds::from_corners(
+                                    point(x0, bounds.top()),
+                                    point(x0 + px(step_w + 0.5), bounds.bottom()),
+                                );
+                                window.paint_quad(fill(strip, rgba((fade_bg_hex << 8) | alpha)));
+                            }
+                        }
+
+                        // Left edge fade (when text has scrolled past the left edge)
+                        let left_strength = (offset_f32 / 10.0).clamp(0.0, 1.0);
+                        if left_strength > 0.02 {
+                            for i in 0..steps {
+                                let frac = 1.0 - (i as f32 / steps as f32);
+                                let alpha = ((frac * frac) * 255.0 * left_strength)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u32;
+                                let x0 = bounds.left() + px(i as f32 * step_w);
+                                let strip = Bounds::from_corners(
+                                    point(x0, bounds.top()),
+                                    point(x0 + px(step_w + 0.5), bounds.bottom()),
+                                );
+                                window.paint_quad(fill(strip, rgba((fade_bg_hex << 8) | alpha)));
+                            }
+                        }
+                    }
+                },
+            )
+            .w_full()
+            .h_full(),
+        )
 }
 
 fn shimmer_block(
@@ -240,6 +367,12 @@ pub struct WishlistApp {
     progress_total: usize,
     sync_task: Option<Task<()>>,
     auto_refresh_task: Option<Task<()>>,
+    is_steam_login_waiting: bool,
+    is_linking_steam: bool,
+    is_profile_loading: bool,
+    confirm_unlink_steam: bool,
+    steam_login_cancel: Option<Arc<AtomicBool>>,
+    steam_login_task: Option<Task<()>>,
 }
 
 impl Focusable for WishlistApp {
@@ -281,10 +414,22 @@ impl WishlistApp {
             progress_total: 0,
             sync_task: None,
             auto_refresh_task: None,
+            is_steam_login_waiting: false,
+            is_linking_steam: false,
+            is_profile_loading: false,
+            confirm_unlink_steam: false,
+            steam_login_cancel: None,
+            steam_login_task: None,
         };
 
         if has_pending && !app.state.games.is_empty() {
             app.resume_pending_games(cx);
+        }
+
+        if !app.state.steam_id.is_empty()
+            && (app.state.steam_persona_name.is_none() || app.state.steam_avatar_path.is_none())
+        {
+            app.fetch_steam_profile_async(cx);
         }
 
         app.restart_auto_refresh_timer(cx);
@@ -406,6 +551,9 @@ impl WishlistApp {
 
     fn set_notification_mode(&mut self, mode: NotificationMode, cx: &mut Context<Self>) {
         self.state.notification_mode = mode;
+        if mode != NotificationMode::Off {
+            system::request_notification_permission();
+        }
         self.persist_state();
         cx.notify();
     }
@@ -603,9 +751,8 @@ impl WishlistApp {
                             }
                         }
                     }
-                    let historical_low = api::fetch_historical_low(appid, Some(&title_for_hist))
-                        .ok()
-                        .flatten();
+                    let historical_low =
+                        api::fetch_historical_low(appid, Some(&title_for_hist)).map_err(|_| ());
                     (
                         rate,
                         GameFetchResult {
@@ -679,6 +826,8 @@ impl WishlistApp {
         if let Some((appid, name)) = self.pending_remove_game.take() {
             self.state.games.retain(|g| g.appid != appid);
             self.state.steam_id.clear();
+            self.state.steam_persona_name = None;
+            self.state.steam_avatar_path = None;
             self.steam_input.clear();
             self.status_message = Some(match self.lang() {
                 AppLanguage::PtBr => format!(
@@ -708,10 +857,114 @@ impl WishlistApp {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = OpenMenu::None;
+        self.confirm_unlink_steam = false;
         self.steam_input.set_value(self.state.steam_id.clone());
         self.show_steam_modal = true;
         window.focus(&self.steam_input.focus);
         cx.notify();
+    }
+
+    fn cancel_steam_openid_login(&mut self) {
+        if let Some(flag) = self.steam_login_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.steam_login_task = None;
+        self.is_steam_login_waiting = false;
+    }
+
+    fn fetch_steam_profile_async(&mut self, cx: &mut Context<Self>) {
+        let steam_id = self.state.steam_id.trim().to_string();
+        if steam_id.is_empty() {
+            return;
+        }
+        self.is_profile_loading = true;
+        let storage = self.storage.clone();
+        cx.spawn(async move |this, cx| {
+            let sid_bg = steam_id.clone();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    let profile = api::fetch_steam_profile(&sid_bg)?;
+                    let avatar_path = profile.avatar_url.as_deref().and_then(|url| {
+                        let bytes = api::download_cover_image(url).ok()?;
+                        storage.save_avatar(&sid_bg, &bytes).ok()
+                    });
+                    Some((profile.persona_name, avatar_path))
+                })
+                .await;
+
+            let _ = this.update(&mut *cx, |app, cx| {
+                app.is_profile_loading = false;
+                if let Some((persona_name, avatar_path)) = fetched {
+                    if app.state.steam_id == steam_id {
+                        if persona_name.is_some() {
+                            app.state.steam_persona_name = persona_name;
+                        }
+                        if avatar_path.is_some() {
+                            app.state.steam_avatar_path = avatar_path;
+                        }
+                        app.persist_state();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_steam_openid_login_click(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_steam_openid_login();
+        self.error_message = None;
+
+        let session = match api::SteamOpenIdSession::start() {
+            Ok(s) => s,
+            Err(err) => {
+                self.error_message = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+
+        let auth_url = session.auth_url.clone();
+        let lang = self.lang();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.steam_login_cancel = Some(cancel_flag.clone());
+        self.is_steam_login_waiting = true;
+        cx.open_url(&auth_url);
+        cx.notify();
+
+        let cancel_for_check = cancel_flag.clone();
+        self.steam_login_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { session.wait_for_callback(lang, cancel_flag) })
+                .await;
+
+            let _ = this.update(&mut *cx, |app, cx| {
+                let was_cancelled = cancel_for_check.load(Ordering::Relaxed);
+                app.is_steam_login_waiting = false;
+                app.steam_login_cancel = None;
+                app.steam_login_task = None;
+
+                match result {
+                    Ok(steam_id) => {
+                        app.steam_input.set_value(steam_id);
+                        app.start_steam_account_sync(cx);
+                    }
+                    Err(err) => {
+                        if !was_cancelled {
+                            app.error_message = Some(err.to_string());
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 
     fn on_close_steam_modal(
@@ -720,6 +973,14 @@ impl WishlistApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_steam_openid_login();
+        if self.is_linking_steam {
+            self.sync_task = None;
+            self.is_linking_steam = false;
+            self.is_syncing = false;
+            self.status_message = None;
+        }
+        self.confirm_unlink_steam = false;
         self.show_steam_modal = false;
         cx.notify();
     }
@@ -730,7 +991,11 @@ impl WishlistApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_steam_openid_login();
+        self.confirm_unlink_steam = false;
         self.state.steam_id.clear();
+        self.state.steam_persona_name = None;
+        self.state.steam_avatar_path = None;
         self.steam_input.clear();
         self.show_steam_modal = false;
         self.persist_state();
@@ -758,6 +1023,7 @@ impl WishlistApp {
                 if self.steam_input.has_selection() {
                     self.steam_input.clear_selection();
                 } else {
+                    self.cancel_steam_openid_login();
                     self.show_steam_modal = false;
                 }
                 cx.notify();
@@ -860,7 +1126,13 @@ impl WishlistApp {
         };
 
         let lang = self.lang();
-        self.show_steam_modal = false;
+        if self.state.steam_id != steam_id {
+            self.state.steam_persona_name = None;
+            self.state.steam_avatar_path = None;
+        }
+        self.cancel_steam_openid_login();
+        self.show_steam_modal = true;
+        self.is_linking_steam = true;
         self.is_syncing = true;
         self.error_message = None;
         self.progress_done = 0;
@@ -877,19 +1149,28 @@ impl WishlistApp {
 
         self.sync_task = Some(cx.spawn(async move |this, cx| {
             let sid_clone = steam_id.clone();
+            let storage_profile = storage.clone();
             let wishlist_res = cx
                 .background_executor()
                 .spawn(async move {
                     let wishlist = api::fetch_wishlist(&sid_clone);
                     let rate = api::fetch_usd_exchange_rate(lang);
-                    (wishlist, rate)
+                    let profile = api::fetch_steam_profile(&sid_clone).map(|p| {
+                        let avatar_path = p.avatar_url.as_deref().and_then(|url| {
+                            let bytes = api::download_cover_image(url).ok()?;
+                            storage_profile.save_avatar(&sid_clone, &bytes).ok()
+                        });
+                        (p.persona_name, avatar_path)
+                    });
+                    (wishlist, rate, profile)
                 })
                 .await;
 
-            let (raw_items, usd_rate) = match wishlist_res {
-                (Ok(items), rate) => (items, rate),
-                (Err(err), _) => {
+            let (raw_items, usd_rate, profile_res) = match wishlist_res {
+                (Ok(items), rate, prof) => (items, rate, prof),
+                (Err(err), _, _) => {
                     let _ = this.update(&mut *cx, |app, cx| {
+                        app.is_linking_steam = false;
                         app.is_syncing = false;
                         app.status_message = None;
                         app.error_message = Some(err.to_string());
@@ -900,8 +1181,14 @@ impl WishlistApp {
             };
 
             let targets: Vec<u64> = match this.update(&mut *cx, |app, cx| {
+                app.is_linking_steam = false;
+                app.show_steam_modal = false;
                 if let Some(rate) = usd_rate {
                     app.state.usd_to_brl = Some(rate);
+                }
+                if let Some((persona_name, avatar_path)) = profile_res {
+                    app.state.steam_persona_name = persona_name;
+                    app.state.steam_avatar_path = avatar_path;
                 }
                 Self::merge_synced_steam_wishlist(app, steam_id.clone(), raw_items);
                 app.state.last_updated_at = Some(Utc::now());
@@ -1102,14 +1389,22 @@ impl WishlistApp {
                                     _ => false,
                                 };
 
+                                let triggered_sale =
+                                    (!was_on_sale && now_on_sale) || (now_on_sale && price_dropped);
                                 let should_notify = match notif_mode {
                                     NotificationMode::Off => false,
-                                    NotificationMode::OnAnySale => {
-                                        (!was_on_sale && now_on_sale)
-                                            || (now_on_sale && price_dropped)
+                                    NotificationMode::AllSales => triggered_sale,
+                                    NotificationMode::FavoritesOnly => {
+                                        game.is_favorite && triggered_sale
                                     }
-                                    NotificationMode::OnBestPriceOnly => {
+                                    NotificationMode::BestPrice => {
                                         (!was_best && now_best) || (now_best && price_dropped)
+                                    }
+                                    NotificationMode::Discount50 => {
+                                        game.price.discount_percent >= 50 && triggered_sale
+                                    }
+                                    NotificationMode::Discount75 => {
+                                        game.price.discount_percent >= 75 && triggered_sale
                                     }
                                 };
 
@@ -1162,29 +1457,120 @@ impl WishlistApp {
 
             // Stage 2: Enrich any newly added / pending games
             if !pending_ids.is_empty() {
-                Self::run_progressive_enrichment(this, cx, storage, pending_ids, lang).await;
-            } else {
-                let _ = this.update(&mut *cx, |app, cx| {
-                    app.is_syncing = false;
-                    app.state.last_updated_at = Some(Utc::now());
-                    app.status_message = Some(match app.lang() {
-                        AppLanguage::PtBr => format!(
-                            "Atualizado ({} em promoção).",
-                            app.state.on_sale_count()
-                        ),
-                        AppLanguage::EsEs => format!(
-                            "Actualizado ({} en oferta).",
-                            app.state.on_sale_count()
-                        ),
-                        AppLanguage::JaJp => {
-                            format!("更新完了（セール中 {}件）", app.state.on_sale_count())
-                        }
-                        _ => format!("Updated ({} on sale).", app.state.on_sale_count()),
-                    });
-                    app.persist_state();
-                    cx.notify();
-                });
+                Self::run_progressive_enrichment(this.clone(), cx, storage, pending_ids, lang)
+                    .await;
             }
+
+            // Stage 3: Retry missing RECORDE (historical low) for paid games that previously
+            // hit CheapShark rate-limits or transient network errors (respecting a 24h cooldown
+            // for games that CheapShark cleanly reported as not found).
+            let now = Utc::now();
+            let missing_hist: Vec<(u64, Option<String>)> = match this.update(&mut *cx, |app, _cx| {
+                app.state
+                    .games
+                    .iter()
+                    .filter(|g| {
+                        let cooldown_elapsed = g
+                            .price
+                            .historical_checked_at
+                            .map(|ts| now - ts >= chrono::Duration::hours(24))
+                            .unwrap_or(true);
+                        matches!(g.status, LoadStatus::Loaded)
+                            && !g.price.is_free
+                            && g.price.base_cents.is_some()
+                            && g.price.historical_low_usd.is_none()
+                            && g.price.historical_max_discount.is_none()
+                            && cooldown_elapsed
+                    })
+                    .map(|g| (g.appid, g.name.clone()))
+                    .collect()
+            }) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+
+            if !missing_hist.is_empty() {
+                let total_missing = missing_hist.len();
+                for (idx, (appid, title)) in missing_hist.into_iter().enumerate() {
+                    let _ = this.update(&mut *cx, |app, cx| {
+                        app.is_syncing = true;
+                        app.progress_done = idx;
+                        app.progress_total = total_missing;
+                        app.status_message = Some(match app.lang() {
+                            AppLanguage::PtBr => {
+                                format!("Buscando recordes ({}/{})...", idx + 1, total_missing)
+                            }
+                            AppLanguage::EsEs => {
+                                format!("Buscando récords ({}/{})...", idx + 1, total_missing)
+                            }
+                            AppLanguage::JaJp => {
+                                format!("最安値を取得中 ({}/{})...", idx + 1, total_missing)
+                            }
+                            _ => format!("Fetching records ({}/{})...", idx + 1, total_missing),
+                        });
+                        cx.notify();
+                    });
+
+                    let hist_res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            api::fetch_historical_low(appid, title.as_deref()).map_err(|_| ())
+                        })
+                        .await;
+
+                    let ok = this.update(&mut *cx, |app, cx| {
+                        if let Ok(maybe_h) = hist_res {
+                            if let Some(game) =
+                                app.state.games.iter_mut().find(|g| g.appid == appid)
+                            {
+                                game.price.historical_checked_at = Some(Utc::now());
+                                if let Some(h) = maybe_h {
+                                    game.price.historical_low_usd =
+                                        h.price_usd.or(game.price.historical_low_usd);
+                                    game.price.historical_max_discount = h
+                                        .max_discount_percent
+                                        .or(game.price.historical_max_discount);
+                                    game.price.historical_low_date =
+                                        h.date.or(game.price.historical_low_date);
+                                }
+                                app.persist_state();
+                            }
+                        }
+                        app.progress_done = idx + 1;
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        return;
+                    }
+
+                    if idx + 1 < total_missing {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(550))
+                            .await;
+                    }
+                }
+            }
+
+            let _ = this.update(&mut *cx, |app, cx| {
+                app.is_syncing = false;
+                app.state.last_updated_at = Some(Utc::now());
+                app.status_message = Some(match app.lang() {
+                    AppLanguage::PtBr => format!(
+                        "Atualizado ({} em promoção).",
+                        app.state.on_sale_count()
+                    ),
+                    AppLanguage::EsEs => format!(
+                        "Actualizado ({} en oferta).",
+                        app.state.on_sale_count()
+                    ),
+                    AppLanguage::JaJp => {
+                        format!("更新完了（セール中 {}件）", app.state.on_sale_count())
+                    }
+                    _ => format!("Updated ({} on sale).", app.state.on_sale_count()),
+                });
+                app.persist_state();
+                cx.notify();
+            });
         }));
     }
 
@@ -1366,6 +1752,12 @@ impl WishlistApp {
                         });
 
                         app.status_message = Some(format!("Import: {} jogos", count));
+                        if !app.state.steam_id.is_empty()
+                            && (app.state.steam_persona_name.is_none()
+                                || app.state.steam_avatar_path.is_none())
+                        {
+                            app.fetch_steam_profile_async(cx);
+                        }
                         if needs_fetch {
                             app.resume_pending_games(cx);
                         }
@@ -1416,6 +1808,7 @@ impl WishlistApp {
                     let prev_hist_usd = game.price.historical_low_usd;
                     let prev_hist_max_disc = game.price.historical_max_discount;
                     let prev_hist_date = game.price.historical_low_date;
+                    let prev_hist_checked = game.price.historical_checked_at;
 
                     if game.name.is_none() {
                         game.name = Some(det.name);
@@ -1436,15 +1829,26 @@ impl WishlistApp {
                             (None, None) => None,
                         };
 
-                    if let Some(hist) = result.historical_low {
-                        new_price.historical_low_usd = hist.price_usd.or(prev_hist_usd);
-                        new_price.historical_max_discount =
-                            hist.max_discount_percent.or(prev_hist_max_disc);
-                        new_price.historical_low_date = hist.date.or(prev_hist_date);
-                    } else {
-                        new_price.historical_low_usd = prev_hist_usd;
-                        new_price.historical_max_discount = prev_hist_max_disc;
-                        new_price.historical_low_date = prev_hist_date;
+                    match result.historical_low {
+                        Ok(Some(hist)) => {
+                            new_price.historical_low_usd = hist.price_usd.or(prev_hist_usd);
+                            new_price.historical_max_discount =
+                                hist.max_discount_percent.or(prev_hist_max_disc);
+                            new_price.historical_low_date = hist.date.or(prev_hist_date);
+                            new_price.historical_checked_at = Some(Utc::now());
+                        }
+                        Ok(None) => {
+                            new_price.historical_low_usd = prev_hist_usd;
+                            new_price.historical_max_discount = prev_hist_max_disc;
+                            new_price.historical_low_date = prev_hist_date;
+                            new_price.historical_checked_at = Some(Utc::now());
+                        }
+                        Err(()) => {
+                            new_price.historical_low_usd = prev_hist_usd;
+                            new_price.historical_max_discount = prev_hist_max_disc;
+                            new_price.historical_low_date = prev_hist_date;
+                            new_price.historical_checked_at = prev_hist_checked;
+                        }
                     }
 
                     game.price = new_price;
@@ -1510,9 +1914,9 @@ impl WishlistApp {
                         }
                     }
 
-                    let historical_low = api::fetch_historical_low(appid, title_for_hist.as_deref())
-                        .ok()
-                        .flatten();
+                    let historical_low =
+                        api::fetch_historical_low(appid, title_for_hist.as_deref())
+                            .map_err(|_| ());
 
                     GameFetchResult {
                         appid,
@@ -1712,6 +2116,9 @@ impl WishlistApp {
                     div()
                         .id("add-game-modal-dialog")
                         .w(px(540.0))
+                        .max_h(relative(0.88))
+                        .flex()
+                        .flex_col()
                         .rounded_sm()
                         .bg(rgb(STEAM_BG))
                         .border_1()
@@ -2853,24 +3260,159 @@ impl WishlistApp {
                             .gap(px(4.0))
                             .child(self.render_language_dropdown(cx))
                             .child(div().w(px(1.0)).h(px(12.0)).bg(rgb(0x2a3748)))
-                            .child(
+                            .child(if self.is_linking_steam || self.is_profile_loading {
                                 div()
                                     .id("btn-open-steam-import")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
+                                    .h(px(30.0))
+                                    .px(px(8.0))
                                     .rounded_sm()
-                                    .hover(|s| s.bg(rgb(0x263445)).text_color(rgb(STEAM_TEXT)))
+                                    .bg(rgb(0x1f2d3d))
+                                    .border_1()
+                                    .border_color(rgb(0x2c445c))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(shimmer_block(
+                                        "hdr-avatar-skel",
+                                        px(22.0).into(),
+                                        px(22.0),
+                                        true,
+                                    ))
+                                    .child(shimmer_block(
+                                        "hdr-name-skel",
+                                        px(76.0).into(),
+                                        px(12.0),
+                                        true,
+                                    ))
+                                    .into_any_element()
+                            } else if has_steam {
+                                let display_user = self
+                                    .state
+                                    .steam_persona_name
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| lang.unknown_user_label())
+                                    .to_string();
+                                let avatar_path = self
+                                    .state
+                                    .steam_avatar_path
+                                    .clone()
+                                    .filter(|p| p.exists());
+
+                                div()
+                                    .id("btn-open-steam-import")
+                                    .h(px(30.0))
+                                    .pl(px(4.0))
+                                    .pr(px(9.0))
+                                    .rounded_sm()
+                                    .bg(rgb(0x1f2d3d))
+                                    .border_1()
+                                    .border_color(rgb(0x2c445c))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .hover(|s| {
+                                        s.bg(rgb(0x283c52)).border_color(rgb(STEAM_BLUE))
+                                    })
                                     .cursor_pointer()
+                                    .on_click(cx.listener(Self::on_open_steam_modal))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .flex_shrink_0()
+                                            .child(if let Some(path) = avatar_path {
+                                                div()
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded_sm()
+                                                    .overflow_hidden()
+                                                    .border_1()
+                                                    .border_color(rgb(0x57cbde))
+                                                    .child(
+                                                        img(path)
+                                                            .w_full()
+                                                            .h_full()
+                                                            .object_fit(ObjectFit::Cover),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x2a475e))
+                                                    .border_1()
+                                                    .border_color(rgb(0x57cbde))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(STEAM_TEXT))
+                                                    .child("U")
+                                                    .into_any_element()
+                                            })
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .right(px(-2.0))
+                                                    .bottom(px(-2.0))
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(STEAM_SALE_LIME))
+                                                    .border_1()
+                                                    .border_color(rgb(STEAM_TOPBAR)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .max_w(px(130.0))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(STEAM_TEXT))
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(display_user),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(STEAM_TEXT_MUTED))
+                                            .child("▾"),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("btn-open-steam-import")
+                                    .h(px(30.0))
+                                    .px(px(11.0))
+                                    .rounded_sm()
+                                    .bg(rgba(0x1a9fff1f))
+                                    .border_1()
+                                    .border_color(rgb(0x2d5e85))
+                                    .hover(|s| {
+                                        s.bg(rgba(0x1a9fff38))
+                                            .border_color(rgb(STEAM_BLUE))
+                                            .text_color(rgb(STEAM_TEXT))
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if has_steam {
-                                        rgb(STEAM_SALE_LIME)
-                                    } else {
-                                        rgb(STEAM_BLUE)
-                                    })
+                                    .text_color(rgb(STEAM_BLUE))
                                     .on_click(cx.listener(Self::on_open_steam_modal))
-                                    .child(lbl_steam),
-                            )
+                                    .child(lbl_steam)
+                                    .into_any_element()
+                            })
                             .child(div().w(px(1.0)).h(px(12.0)).bg(rgb(0x2a3748)))
                             .child(
                                 div()
@@ -3173,15 +3715,22 @@ impl WishlistApp {
     fn render_settings_modal(&self, _window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang();
         let notif = self.state.notification_mode;
+        let notif_enabled = notif != NotificationMode::Off;
         let autostart = self.state.launch_at_login;
 
         let (
             title,
             sec_notif,
-            notif_off,
-            notif_sale,
-            notif_best,
+            notif_enable_lbl,
+            notif_enable_sub,
+            notif_when_lbl,
+            opt_all,
+            opt_fav,
+            opt_best,
+            opt_50,
+            opt_75,
             btn_test,
+            test_notif_body,
             sec_sys,
             autostart_lbl,
             autostart_sub,
@@ -3190,10 +3739,16 @@ impl WishlistApp {
             AppLanguage::PtBr => (
                 "CONFIGURAÇÕES",
                 "NOTIFICAÇÕES DE PREÇO",
-                "Desligadas",
-                "Qualquer promoção",
-                "Apenas melhor preço",
+                "Ativar notificações",
+                "Receba alertas quando os jogos entrarem em promoção.",
+                "NOTIFICAR QUANDO:",
+                "Todas as promoções",
+                "Apenas favoritos",
+                "Melhor preço",
+                "50% ou mais",
+                "75% ou mais",
                 "Testar",
+                "Notificações ativas! Você será avisado quando os preços caírem.",
                 "SISTEMA",
                 "Iniciar Waitlist ao ligar o computador",
                 "Abre o aplicativo automaticamente no login do sistema.",
@@ -3201,11 +3756,17 @@ impl WishlistApp {
             ),
             AppLanguage::EsEs => (
                 "AJUSTES",
-                "NOTIFICACIONES",
-                "Desactivadas",
-                "Cualquier oferta",
-                "Solo mejor precio",
+                "NOTIFICACIONES DE PRECIO",
+                "Activar notificaciones",
+                "Recibe alertas cuando los juegos entren en oferta.",
+                "NOTIFICAR CUANDO:",
+                "Todas las ofertas",
+                "Solo favoritos",
+                "Mejor precio",
+                "50% o más",
+                "75% o más",
                 "Probar",
+                "¡Notificaciones activas! Te avisaremos cuando bajen los precios.",
                 "SISTEMA",
                 "Iniciar Waitlist al encender el equipo",
                 "Abre la aplicación automáticamente al iniciar sesión.",
@@ -3214,10 +3775,16 @@ impl WishlistApp {
             AppLanguage::JaJp => (
                 "設定",
                 "通知設定",
-                "オフ",
+                "通知を有効にする",
+                "ゲームがセールになった時に通知を受け取ります。",
+                "通知する条件:",
                 "すべてのセール",
-                "最安値のみ",
+                "お気に入りのみ",
+                "最安値",
+                "50%オフ以上",
+                "75%オフ以上",
                 "テスト",
+                "通知が有効です！値下がり時にお知らせします。",
                 "システム",
                 "PC起動時にWaitlistを自動起動",
                 "ログイン時にアプリを自動で開きます。",
@@ -3226,10 +3793,16 @@ impl WishlistApp {
             _ => (
                 "SETTINGS",
                 "PRICE NOTIFICATIONS",
-                "Off",
-                "Any sale",
-                "Best price only",
+                "Enable notifications",
+                "Receive alerts when games in your Waitlist go on sale.",
+                "NOTIFY FOR:",
+                "All sales",
+                "Favorites only",
+                "Best price",
+                "50% or more",
+                "75% or more",
                 "Test",
+                "Notifications active! You'll be alerted when prices drop.",
                 "SYSTEM",
                 "Launch Waitlist at login",
                 "Automatically start Waitlist when you turn on your computer.",
@@ -3237,10 +3810,12 @@ impl WishlistApp {
             ),
         };
 
-        let notif_options = [
-            (NotificationMode::Off, notif_off),
-            (NotificationMode::OnAnySale, notif_sale),
-            (NotificationMode::OnBestPriceOnly, notif_best),
+        let notif_options: [(NotificationMode, &str); 5] = [
+            (NotificationMode::AllSales, opt_all),
+            (NotificationMode::FavoritesOnly, opt_fav),
+            (NotificationMode::BestPrice, opt_best),
+            (NotificationMode::Discount50, opt_50),
+            (NotificationMode::Discount75, opt_75),
         ];
 
         deferred(
@@ -3258,6 +3833,9 @@ impl WishlistApp {
                     div()
                         .id("settings-modal-dialog")
                         .w(px(500.0))
+                        .max_h(relative(0.88))
+                        .flex()
+                        .flex_col()
                         .rounded_sm()
                         .bg(rgb(STEAM_BG))
                         .border_1()
@@ -3265,11 +3843,12 @@ impl WishlistApp {
                         .shadow_lg()
                         .overflow_hidden()
                         .on_click(|_ev, _w, cx| cx.stop_propagation())
-                        .child(div().w_full().h(px(3.0)).bg(rgb(STEAM_BLUE)))
+                        .child(div().w_full().h(px(3.0)).flex_shrink_0().bg(rgb(STEAM_BLUE)))
                         .child(
                             div()
                                 .px(px(20.0))
                                 .py(px(14.0))
+                                .flex_shrink_0()
                                 .bg(rgb(STEAM_TOPBAR))
                                 .border_b_1()
                                 .border_color(rgb(0x232f3e))
@@ -3306,6 +3885,10 @@ impl WishlistApp {
                         )
                         .child(
                             div()
+                                .id("settings-modal-body-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
                                 .p(px(20.0))
                                 .flex()
                                 .flex_col()
@@ -3314,7 +3897,7 @@ impl WishlistApp {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(8.0))
+                                        .gap(px(10.0))
                                         .child(
                                             div()
                                                 .flex()
@@ -3331,8 +3914,8 @@ impl WishlistApp {
                                                 .child(
                                                     div()
                                                         .id("btn-test-notif")
-                                                        .px(px(8.0))
-                                                        .py(px(2.0))
+                                                        .px(px(10.0))
+                                                        .py(px(3.0))
                                                         .rounded_sm()
                                                         .bg(rgb(STEAM_BTN_SEC))
                                                         .hover(|s| {
@@ -3342,75 +3925,221 @@ impl WishlistApp {
                                                         .cursor_pointer()
                                                         .text_xs()
                                                         .text_color(rgb(STEAM_TEXT_SEC))
-                                                        .on_click(|_ev, _w, cx| {
+                                                        .on_click(move |_ev, _w, cx| {
                                                             cx.stop_propagation();
                                                             system::send_notification(
                                                                 "Waitlist",
-                                                                "Notificações ativas! Você será avisado quando os preços caírem.",
+                                                                test_notif_body,
                                                             );
                                                         })
                                                         .child(btn_test),
                                                 ),
                                         )
+                                        // Master Notifications Toggle Switch (uniform with System toggle)
                                         .child(
                                             div()
+                                                .id("toggle-notif-master")
+                                                .p(px(10.0))
+                                                .rounded_sm()
+                                                .bg(rgb(STEAM_SUBHEADER))
+                                                .border_1()
+                                                .border_color(if notif_enabled {
+                                                    rgb(STEAM_BLUE)
+                                                } else {
+                                                    rgb(0x233547)
+                                                })
+                                                .hover(|s| s.border_color(rgb(STEAM_BLUE)))
+                                                .cursor_pointer()
                                                 .flex()
                                                 .flex_row()
-                                                .gap(px(8.0))
-                                                .children(notif_options.into_iter().enumerate().map(
-                                                    |(idx, (mode, label))| {
-                                                        let active = notif == mode;
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(12.0))
+                                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                    cx.stop_propagation();
+                                                    let next = if notif_enabled {
+                                                        NotificationMode::Off
+                                                    } else {
+                                                        NotificationMode::AllSales
+                                                    };
+                                                    this.set_notification_mode(next, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(STEAM_TEXT))
+                                                                .child(notif_enable_lbl),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                                .child(notif_enable_sub),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(38.0))
+                                                        .h(px(20.0))
+                                                        .p(px(2.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(if notif_enabled {
+                                                            rgb(STEAM_BLUE_BTN)
+                                                        } else {
+                                                            rgb(0x2a3748)
+                                                        })
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .when(notif_enabled, |el| el.justify_end())
+                                                        .when(!notif_enabled, |el| {
+                                                            el.justify_start()
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w(px(16.0))
+                                                                .h(px(16.0))
+                                                                .rounded_full()
+                                                                .bg(rgb(STEAM_TEXT)),
+                                                        ),
+                                                ),
+                                        )
+                                        // Uniform 2-column grid of notification categories
+                                        .when(notif_enabled, |col| {
+                                            col.child(
+                                                div()
+                                                    .pt(px(2.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(8.0))
+                                                    .child(
                                                         div()
-                                                            .id(SharedString::from(format!(
-                                                                "notif-opt-{}",
-                                                                idx
-                                                            )))
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .h(px(34.0))
-                                                            .px(px(10.0))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .rounded_sm()
-                                                            .bg(if active {
-                                                                rgb(0x2a475e)
-                                                            } else {
-                                                                rgb(STEAM_SUBHEADER)
-                                                            })
-                                                            .border_1()
-                                                            .border_color(if active {
-                                                                rgb(STEAM_BLUE)
-                                                            } else {
-                                                                rgb(0x233547)
-                                                            })
-                                                            .hover(|s| {
-                                                                s.border_color(rgb(STEAM_BLUE))
-                                                            })
-                                                            .cursor_pointer()
                                                             .text_xs()
-                                                            .font_weight(if active {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::NORMAL
-                                                            })
-                                                            .text_color(if active {
-                                                                rgb(STEAM_TEXT)
-                                                            } else {
-                                                                rgb(STEAM_TEXT_SEC)
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _ev, _w, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.set_notification_mode(
-                                                                        mode, cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child(label)
-                                                    },
-                                                )),
-                                        ),
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(STEAM_TEXT_MUTED))
+                                                            .child(notif_when_lbl),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .grid()
+                                                            .grid_cols(2)
+                                                            .gap(px(8.0))
+                                                            .children(
+                                                                notif_options
+                                                                    .into_iter()
+                                                                    .enumerate()
+                                                                    .map(|(idx, (mode, label))| {
+                                                                        let active = notif == mode;
+                                                                        div()
+                                                                            .id(SharedString::from(
+                                                                                format!(
+                                                                                    "notif-opt-{}",
+                                                                                    idx
+                                                                                ),
+                                                                            ))
+                                                                            .h(px(36.0))
+                                                                            .px(px(12.0))
+                                                                            .rounded_sm()
+                                                                            .bg(if active {
+                                                                                rgb(0x243b52)
+                                                                            } else {
+                                                                                rgb(STEAM_SUBHEADER)
+                                                                            })
+                                                                            .border_1()
+                                                                            .border_color(if active {
+                                                                                rgb(STEAM_BLUE)
+                                                                            } else {
+                                                                                rgb(0x233547)
+                                                                            })
+                                                                            .hover(|s| {
+                                                                                s.border_color(rgb(
+                                                                                    STEAM_BLUE,
+                                                                                ))
+                                                                            })
+                                                                            .cursor_pointer()
+                                                                            .flex()
+                                                                            .flex_row()
+                                                                            .items_center()
+                                                                            .gap(px(8.0))
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _ev,
+                                                                                      _w,
+                                                                                      cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    this.set_notification_mode(
+                                                                                        mode, cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .child(
+                                                                                div()
+                                                                                    .w(px(14.0))
+                                                                                    .h(px(14.0))
+                                                                                    .flex_shrink_0()
+                                                                                    .rounded_full()
+                                                                                    .border_1()
+                                                                                    .border_color(
+                                                                                        if active {
+                                                                                            rgb(STEAM_BLUE)
+                                                                                        } else {
+                                                                                            rgb(0x4b637a)
+                                                                                        },
+                                                                                    )
+                                                                                    .flex()
+                                                                                    .items_center()
+                                                                                    .justify_center()
+                                                                                    .when(
+                                                                                        active,
+                                                                                        |dot| {
+                                                                                            dot.child(
+                                                                                                div()
+                                                                                                    .w(px(7.0))
+                                                                                                    .h(px(7.0))
+                                                                                                    .rounded_full()
+                                                                                                    .bg(rgb(STEAM_BLUE)),
+                                                                                            )
+                                                                                        },
+                                                                                    ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .text_xs()
+                                                                                    .font_weight(
+                                                                                        if active {
+                                                                                            FontWeight::SEMIBOLD
+                                                                                        } else {
+                                                                                            FontWeight::NORMAL
+                                                                                        },
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        if active {
+                                                                                            rgb(STEAM_TEXT)
+                                                                                        } else {
+                                                                                            rgb(STEAM_TEXT_SEC)
+                                                                                        },
+                                                                                    )
+                                                                                    .overflow_hidden()
+                                                                                    .text_ellipsis()
+                                                                                    .whitespace_nowrap()
+                                                                                    .child(label),
+                                                                            )
+                                                                    }),
+                                                            ),
+                                                    ),
+                                            )
+                                        }),
                                 )
                                 .child(div().w_full().h(px(1.0)).bg(rgb(0x233547)))
                                 .child(
@@ -3542,97 +4271,86 @@ impl WishlistApp {
         .with_priority(10)
     }
 
-    /// Reformulated Steam Account Sync Modal with clear step-by-step tutorial
-    /// explaining how to find SteamID64 in Steam → Account Details.
+    /// Steam Account Modal — cleanly separated into 3 states with scrollable body:
+    /// 1. Linking loading screen (`is_linking_steam`)
+    /// 2. Linked account overview + inline unlink confirmation (`has_linked`)
+    /// 3. Unlinked sign-in via Steam OpenID 2.0 or manual SteamID64 (`!has_linked`)
     fn render_steam_modal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang();
         let is_focused = self.steam_input.focus.is_focused(window);
         let is_empty = self.steam_input.value.is_empty();
         let has_linked = !self.state.steam_id.is_empty();
+        let synced_count = self
+            .state
+            .games
+            .iter()
+            .filter(|g| g.source == GameSource::SteamWishlist)
+            .count();
 
-        let (
-            title,
-            connected_badge,
-            field_label,
-            placeholder,
-            tut_title,
-            step1,
-            step2,
-            step3,
-            open_acc_lbl,
-            tip,
-            btn_paste,
-            btn_unlink,
-            btn_cancel,
-            btn_confirm,
-        ) = match lang {
-            AppLanguage::PtBr => (
-                "SINCRONIZAR CONTA STEAM",
-                "● CONECTADO",
-                "STEAMID64 (17 DÍGITOS)",
-                "Ex: 76561198000000000",
-                "COMO ENCONTRAR SEU STEAMID64",
-                "Abra a Steam, clique no seu nome no canto superior direito e acesse \"Detalhes da conta\".",
-                "Logo abaixo do seu nome de usuário, copie o número de 17 dígitos em \"ID Steam\".",
-                "Certifique-se de que \"Detalhes de jogos\" esteja como Público em Editar perfil → Privacidade.",
-                "Abrir Detalhes da conta na Steam ↗",
-                "Jogos adicionados manualmente permanecem separados e nunca são removidos pela sincronização.",
-                "Colar",
-                "Desvincular conta",
-                "Cancelar",
-                "Sincronizar",
-            ),
-            AppLanguage::EsEs => (
-                "SINCRONIZAR CUENTA STEAM",
-                "● CONECTADO",
-                "STEAMID64 (17 DÍGITOS)",
-                "Ej: 76561198000000000",
-                "CÓMO ENCONTRAR TU STEAMID64",
-                "Abre Steam, haz clic en tu nombre arriba a la derecha y entra en \"Detalles de la cuenta\".",
-                "Debajo de tu nombre de usuario, copia el número de 17 dígitos en \"ID de Steam\".",
-                "Asegúrate de que \"Detalles de juegos\" esté en Público en Editar perfil → Privacidad.",
-                "Abrir Detalles de la cuenta en Steam ↗",
-                "Los juegos añadidos manualmente se mantienen independientes y nunca se eliminan al sincronizar.",
-                "Pegar",
-                "Desvincular",
-                "Cancelar",
-                "Sincronizar",
-            ),
-            AppLanguage::JaJp => (
-                "STEAMアカウント同期",
-                "● 接続済み",
-                "STEAMID64（17桁）",
-                "例: 76561198000000000",
-                "STEAMID64の確認方法",
-                "Steamを開き、右上のユーザー名をクリックして「アカウント詳細」を開きます。",
-                "ユーザー名の下に表示される17桁の「Steam ID」をコピーしてください。",
-                "プロフィール編集 → プライバシー設定で「ゲームの詳細」が「公開」になっていることを確認してください。",
-                "Steamアカウント詳細を開く ↗",
-                "手動で追加したゲームは同期によって削除されません。",
-                "貼り付け",
-                "連携解除",
-                "キャンセル",
-                "同期する",
-            ),
-            _ => (
-                "SYNC STEAM ACCOUNT",
-                "● CONNECTED",
-                "STEAMID64 (17 DIGITS)",
-                "e.g. 76561198000000000",
-                "HOW TO FIND YOUR STEAMID64",
-                "Open Steam, click your username in the top-right corner, and go to \"Account details\".",
-                "Right under your username, copy the 17-digit number labeled \"Steam ID\".",
-                "Make sure \"Game details\" is set to Public under Edit Profile → Privacy Settings.",
-                "Open Steam Account Details ↗",
-                "Manually added games stay completely separate and are never removed by account sync.",
-                "Paste",
-                "Unlink account",
-                "Cancel",
-                "Sync Account",
-            ),
+        let modal_title = if self.confirm_unlink_steam {
+            match lang {
+                AppLanguage::PtBr => "DESVINCULAR CONTA STEAM",
+                AppLanguage::EsEs => "DESVINCULAR CUENTA STEAM",
+                AppLanguage::JaJp => "STEAMアカウント連携解除",
+                _ => "UNLINK STEAM ACCOUNT",
+            }
+        } else if has_linked && !self.is_linking_steam {
+            match lang {
+                AppLanguage::PtBr => "CONTA STEAM",
+                AppLanguage::EsEs => "CUENTA STEAM",
+                AppLanguage::JaJp => "STEAMアカウント",
+                _ => "STEAM ACCOUNT",
+            }
+        } else {
+            match lang {
+                AppLanguage::PtBr => "SINCRONIZAR CONTA STEAM",
+                AppLanguage::EsEs => "SINCRONIZAR CUENTA STEAM",
+                AppLanguage::JaJp => "STEAMアカウント同期",
+                _ => "SYNC STEAM ACCOUNT",
+            }
         };
 
-        let steps = [("1", step1), ("2", step2), ("3", step3)];
+        let (btn_close, btn_cancel, btn_back, btn_confirm, btn_unlink, btn_confirm_unlink) =
+            match lang {
+                AppLanguage::PtBr => (
+                    "Fechar",
+                    "Cancelar",
+                    "Voltar",
+                    "Sincronizar",
+                    "Desvincular conta",
+                    "Confirmar desvinculação",
+                ),
+                AppLanguage::EsEs => (
+                    "Cerrar",
+                    "Cancelar",
+                    "Volver",
+                    "Sincronizar",
+                    "Desvincular cuenta",
+                    "Confirmar desvinculación",
+                ),
+                AppLanguage::JaJp => (
+                    "閉じる",
+                    "キャンセル",
+                    "戻る",
+                    "同期する",
+                    "連携を解除",
+                    "解除を確定",
+                ),
+                _ => (
+                    "Close",
+                    "Cancel",
+                    "Back",
+                    "Sync Account",
+                    "Unlink account",
+                    "Confirm Unlink",
+                ),
+            };
+
+        let accent_bar_color = if self.confirm_unlink_steam {
+            rgb(STEAM_DANGER_BORDER)
+        } else {
+            rgb(STEAM_BLUE)
+        };
 
         deferred(
             div()
@@ -3648,7 +4366,10 @@ impl WishlistApp {
                 .child(
                     div()
                         .id("steam-modal-dialog")
-                        .w(px(530.0))
+                        .w(px(500.0))
+                        .max_h(relative(0.88))
+                        .flex()
+                        .flex_col()
                         .rounded_sm()
                         .bg(rgb(STEAM_BG))
                         .border_1()
@@ -3656,12 +4377,13 @@ impl WishlistApp {
                         .shadow_lg()
                         .overflow_hidden()
                         .on_click(|_ev, _w, cx| cx.stop_propagation())
-                        .child(div().w_full().h(px(3.0)).bg(rgb(STEAM_BLUE)))
-                        // Header
+                        .child(div().w_full().h(px(3.0)).flex_shrink_0().bg(accent_bar_color))
+                        // Header (clean — no redundant status badge)
                         .child(
                             div()
                                 .px(px(20.0))
                                 .py(px(14.0))
+                                .flex_shrink_0()
                                 .bg(rgb(STEAM_TOPBAR))
                                 .border_b_1()
                                 .border_color(rgb(0x232f3e))
@@ -3671,30 +4393,10 @@ impl WishlistApp {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(STEAM_TEXT))
-                                                .child(title),
-                                        )
-                                        .when(has_linked, |el| {
-                                            el.child(
-                                                div()
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
-                                                    .rounded_sm()
-                                                    .bg(rgb(STEAM_SALE_BADGE_BG))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(STEAM_SALE_LIME))
-                                                    .child(connected_badge),
-                                            )
-                                        }),
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(STEAM_TEXT))
+                                        .child(modal_title),
                                 )
                                 .child(
                                     div()
@@ -3716,236 +4418,855 @@ impl WishlistApp {
                                         .child("×"),
                                 ),
                         )
-                        // Body
+                        // Scrollable Body
                         .child(
                             div()
-                                .p(px(20.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(16.0))
-                                // Input group
-                                .child(
+                                .id("steam-modal-body-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(if self.is_linking_steam {
+                                    // --- STATE 1: Linking Loading Screen ---
+                                    let (linking_title, linking_sub) = match lang {
+                                        AppLanguage::PtBr => (
+                                            "Conectando à sua conta Steam...",
+                                            "Carregando perfil, avatar e lista de desejos.",
+                                        ),
+                                        AppLanguage::EsEs => (
+                                            "Conectando a tu cuenta de Steam...",
+                                            "Cargando perfil, avatar y lista de deseados.",
+                                        ),
+                                        AppLanguage::JaJp => (
+                                            "Steamアカウントに接続中...",
+                                            "プロフィール、アバター、ウィッシュリストを取得しています。",
+                                        ),
+                                        _ => (
+                                            "Connecting to your Steam account...",
+                                            "Loading profile, avatar, and wishlist.",
+                                        ),
+                                    };
+
                                     div()
+                                        .px(px(24.0))
+                                        .py(px(40.0))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(6.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(14.0))
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(STEAM_BLUE))
-                                                .child(field_label),
+                                                .relative()
+                                                .w(px(58.0))
+                                                .h(px(58.0))
+                                                .rounded_md()
+                                                .overflow_hidden()
+                                                .border_1()
+                                                .border_color(rgb(STEAM_BLUE))
+                                                .child(shimmer_block(
+                                                    "modal-link-avatar-skel",
+                                                    px(58.0).into(),
+                                                    px(58.0),
+                                                    false,
+                                                )),
                                         )
                                         .child(
                                             div()
-                                                .id("steam-id-modal-input")
-                                                .w_full()
-                                                .h(px(38.0))
-                                                .pl(px(12.0))
-                                                .pr(px(5.0))
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .w(px(8.0))
+                                                                .h(px(8.0))
+                                                                .rounded_full()
+                                                                .bg(rgb(STEAM_BLUE))
+                                                                .with_animation(
+                                                                    "steam-linking-dot",
+                                                                    Animation::new(
+                                                                        Duration::from_millis(900),
+                                                                    )
+                                                                    .repeat(),
+                                                                    |dot, delta| {
+                                                                        let alpha = if delta < 0.5 {
+                                                                            0.35 + delta * 1.3
+                                                                        } else {
+                                                                            1.0 - (delta - 0.5) * 1.3
+                                                                        };
+                                                                        dot.opacity(
+                                                                            alpha.clamp(0.3, 1.0),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(rgb(STEAM_TEXT))
+                                                                .child(linking_title),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(STEAM_TEXT_MUTED))
+                                                        .child(linking_sub),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(280.0))
+                                                .h(px(4.0))
+                                                .mt(px(4.0))
+                                                .rounded_full()
+                                                .bg(rgb(STEAM_INPUT_BG))
+                                                .overflow_hidden()
+                                                .relative()
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .w(relative(0.45))
+                                                        .rounded_full()
+                                                        .bg(rgb(STEAM_BLUE))
+                                                        .with_animation(
+                                                            "steam-linking-bar",
+                                                            Animation::new(Duration::from_millis(
+                                                                1200,
+                                                            ))
+                                                            .repeat(),
+                                                            |bar, delta| {
+                                                                bar.left(relative(
+                                                                    -0.45 + delta * 1.45,
+                                                                ))
+                                                            },
+                                                        ),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                } else if has_linked && self.confirm_unlink_steam {
+                                    // --- STATE 2B: Unlink Account Confirmation ---
+                                    let (warn_title, warn_body, warn_note) = match lang {
+                                        AppLanguage::PtBr => (
+                                            "Tem certeza que deseja desvincular sua conta Steam?",
+                                            "A sincronização automática com a sua lista de desejos da Steam será desativada.",
+                                            "Sua lista atual de jogos permanecerá inalterada — nenhum jogo será removido, a menos que você clique em \"Limpar\".",
+                                        ),
+                                        AppLanguage::EsEs => (
+                                            "¿Seguro que deseas desvincular tu cuenta de Steam?",
+                                            "Se desactivará la sincronización automática con tu lista de deseados de Steam.",
+                                            "Tu lista actual de juegos permanecerá intacta — no se eliminará ningún juego a menos que pulses \"Vaciar\".",
+                                        ),
+                                        AppLanguage::JaJp => (
+                                            "Steamアカウントの連携を解除しますか？",
+                                            "Steamウィッシュリストとの自動同期が停止されます。",
+                                            "現在のゲームリストはそのまま残ります。「クリア」を押さない限りゲームは削除されません。",
+                                        ),
+                                        _ => (
+                                            "Are you sure you want to unlink your Steam account?",
+                                            "Automatic syncing with your Steam Wishlist will be turned off.",
+                                            "Your current game list will remain unchanged — no games will be removed unless you click \"Clear\".",
+                                        ),
+                                    };
+
+                                    div()
+                                        .p(px(20.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(STEAM_TEXT))
+                                                .child(warn_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(STEAM_TEXT_SEC))
+                                                .child(warn_body),
+                                        )
+                                        .child(
+                                            div()
+                                                .p(px(12.0))
+                                                .rounded_sm()
+                                                .bg(rgb(STEAM_SUBHEADER))
+                                                .border_1()
+                                                .border_color(rgb(0x2c445c))
+                                                .text_xs()
+                                                .text_color(rgb(STEAM_TEXT_SEC))
+                                                .child(warn_note),
+                                        )
+                                        .into_any_element()
+                                } else if has_linked {
+                                    // --- STATE 2A: Connected Account Overview (clean, focused) ---
+                                    let display_user = self
+                                        .state
+                                        .steam_persona_name
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| lang.unknown_user_label())
+                                        .to_string();
+                                    let avatar_path = self
+                                        .state
+                                        .steam_avatar_path
+                                        .clone()
+                                        .filter(|p| p.exists());
+                                    let sid = self.state.steam_id.clone();
+
+                                    let (synced_lbl, info_title, info_desc) = match lang {
+                                        AppLanguage::PtBr => (
+                                            format!("{} jogos sincronizados com a Steam", synced_count),
+                                            "SINCRONIZAÇÃO AUTOMÁTICA ATIVA",
+                                            "A cada atualização, jogos adicionados ou removidos na sua lista de desejos da Steam são sincronizados automaticamente. Jogos adicionados manualmente permanecem independentes.",
+                                        ),
+                                        AppLanguage::EsEs => (
+                                            format!("{} juegos sincronizados con Steam", synced_count),
+                                            "SINCRONIZACIÓN AUTOMÁTICA ACTIVA",
+                                            "En cada actualización, los juegos añadidos o eliminados en tu lista de deseados de Steam se sincronizan automáticamente. Los juegos añadidos manualmente se mantienen independientes.",
+                                        ),
+                                        AppLanguage::JaJp => (
+                                            format!("Steamと同期中のゲーム: {}件", synced_count),
+                                            "自動同期が有効",
+                                            "更新ごとにSteamウィッシュリストの追加・削除が自動で同期されます。手動で追加したゲームは独立して保持されます。",
+                                        ),
+                                        _ => (
+                                            format!("{} games synced with Steam", synced_count),
+                                            "AUTOMATIC SYNC ACTIVE",
+                                            "On every refresh, games added or removed on your Steam Wishlist are synced automatically. Manually added games stay completely separate.",
+                                        ),
+                                    };
+
+                                    div()
+                                        .p(px(20.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(14.0))
+                                        .child(
+                                            div()
+                                                .p(px(14.0))
+                                                .rounded_sm()
+                                                .bg(rgb(STEAM_SUBHEADER))
+                                                .border_1()
+                                                .border_color(rgb(0x2c445c))
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap(px(6.0))
-                                                .rounded_sm()
-                                                .bg(rgb(STEAM_INPUT_BG))
-                                                .border_1()
-                                                .border_color(if is_focused {
-                                                    rgb(STEAM_BLUE)
-                                                } else {
-                                                    rgb(STEAM_BORDER)
-                                                })
-                                                .hover(|s| {
-                                                    s.border_color(if is_focused {
-                                                        rgb(STEAM_BLUE)
-                                                    } else {
-                                                        rgb(0x4b7496)
-                                                    })
-                                                })
-                                                .cursor_text()
-                                                .track_focus(&self.steam_input.focus)
-                                                .on_key_down(
-                                                    cx.listener(Self::on_steam_input_key_down),
-                                                )
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, ev, window, cx| {
-                                                        cx.stop_propagation();
-                                                        window.focus(&this.steam_input.focus);
-                                                        this.steam_input.handle_mouse_down(ev);
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .on_mouse_move(cx.listener(|this, ev, _w, cx| {
-                                                    if this.steam_input.handle_mouse_move(ev) {
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .on_mouse_up(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _ev, _w, _cx| {
-                                                        this.steam_input.handle_mouse_up();
-                                                    }),
-                                                )
-                                                .on_mouse_up_out(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _ev, _w, _cx| {
-                                                        this.steam_input.handle_mouse_up();
-                                                    }),
-                                                )
-                                                .child(
-                                                    self.steam_input
-                                                        .render_canvas(placeholder, is_focused),
-                                                )
-                                                .when(!is_empty, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .id("btn-clear-steam-id")
-                                                            .w(px(20.0))
-                                                            .h(px(20.0))
-                                                            .flex_shrink_0()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .rounded_sm()
-                                                            .hover(|s| {
-                                                                s.bg(rgb(STEAM_BTN_SEC_HOVER))
-                                                                    .text_color(rgb(STEAM_TEXT))
-                                                            })
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .text_color(rgb(STEAM_TEXT_MUTED))
-                                                            .on_click(cx.listener(
-                                                                |this, _ev, window, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.steam_input.clear();
-                                                                    window.focus(
-                                                                        &this.steam_input.focus,
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child("×"),
-                                                    )
-                                                })
+                                                .gap(px(14.0))
                                                 .child(
                                                     div()
-                                                        .id("btn-paste-inside")
-                                                        .h(px(26.0))
-                                                        .px(px(10.0))
+                                                        .relative()
+                                                        .w(px(48.0))
+                                                        .h(px(48.0))
                                                         .flex_shrink_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .rounded_sm()
-                                                        .bg(rgb(STEAM_BTN_SEC))
-                                                        .hover(|s| {
-                                                            s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                                        .child(if let Some(path) = avatar_path {
+                                                            div()
+                                                                .w(px(48.0))
+                                                                .h(px(48.0))
+                                                                .rounded_sm()
+                                                                .overflow_hidden()
+                                                                .border_1()
+                                                                .border_color(rgb(0x57cbde))
+                                                                .child(
+                                                                    img(path)
+                                                                        .w_full()
+                                                                        .h_full()
+                                                                        .object_fit(
+                                                                            ObjectFit::Cover,
+                                                                        ),
+                                                                )
+                                                                .into_any_element()
+                                                        } else {
+                                                            div()
+                                                                .w(px(48.0))
+                                                                .h(px(48.0))
+                                                                .rounded_sm()
+                                                                .bg(rgb(0x2a475e))
+                                                                .border_1()
+                                                                .border_color(rgb(0x57cbde))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_lg()
+                                                                .font_weight(FontWeight::BOLD)
                                                                 .text_color(rgb(STEAM_TEXT))
+                                                                .child("U")
+                                                                .into_any_element()
                                                         })
-                                                        .cursor_pointer()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(STEAM_BLUE))
-                                                        .on_click(cx.listener(
-                                                            |this, ev, window, cx| {
-                                                                cx.stop_propagation();
-                                                                this.on_steam_paste_click(
-                                                                    ev, window, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(btn_paste),
-                                                ),
-                                        ),
-                                )
-                                // Step-by-step Tutorial Card
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .p(px(14.0))
-                                        .rounded_sm()
-                                        .bg(rgb(STEAM_SUBHEADER))
-                                        .border_1()
-                                        .border_color(rgb(0x233547))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(10.0))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(STEAM_TEXT_SEC))
-                                                .child(tut_title),
-                                        )
-                                        .children(steps.into_iter().map(|(num, text)| {
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_row()
-                                                .items_start()
-                                                .gap(px(10.0))
-                                                .child(
-                                                    div()
-                                                        .w(px(18.0))
-                                                        .h(px(18.0))
-                                                        .flex_shrink_0()
-                                                        .rounded_full()
-                                                        .bg(rgb(0x243b52))
-                                                        .border_1()
-                                                        .border_color(rgb(STEAM_BORDER))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(STEAM_BLUE))
-                                                        .child(num),
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .right(px(-2.0))
+                                                                .bottom(px(-2.0))
+                                                                .w(px(10.0))
+                                                                .h(px(10.0))
+                                                                .rounded_full()
+                                                                .bg(rgb(STEAM_SALE_LIME))
+                                                                .border_1()
+                                                                .border_color(rgb(STEAM_SUBHEADER)),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex_1()
-                                                        .w_0()
                                                         .min_w_0()
-                                                        .text_xs()
-                                                        .text_color(rgb(STEAM_TEXT_SEC))
-                                                        .child(text),
-                                                )
-                                        }))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(3.0))
+                                                        .child(
+                                                            div()
+                                                                .text_base()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(rgb(STEAM_TEXT))
+                                                                .overflow_hidden()
+                                                                .text_ellipsis()
+                                                                .whitespace_nowrap()
+                                                                .child(display_user),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                                .child(format!("SteamID64: {}", sid)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(STEAM_BLUE))
+                                                                .child(synced_lbl),
+                                                        ),
+                                                ),
+                                        )
                                         .child(
                                             div()
-                                                .pt(px(2.0))
+                                                .p(px(14.0))
+                                                .rounded_sm()
+                                                .bg(rgb(STEAM_SUBHEADER))
+                                                .border_1()
+                                                .border_color(rgb(0x233547))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
                                                 .child(
                                                     div()
-                                                        .id("link-steam-account-details")
-                                                        .cursor_pointer()
                                                         .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(STEAM_BLUE))
-                                                        .hover(|s| s.text_color(rgb(STEAM_TEXT)))
-                                                        .on_click(|_ev, _w, cx| {
-                                                            cx.stop_propagation();
-                                                            cx.open_url("https://store.steampowered.com/account/");
-                                                        })
-                                                        .child(open_acc_lbl),
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(STEAM_TEXT_SEC))
+                                                        .child(info_title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(STEAM_TEXT_MUTED))
+                                                        .child(info_desc),
                                                 ),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    // --- STATE 3: Unlinked — Sign in with Steam or Manual SteamID64 ---
+                                    let (
+                                        btn_steam_login,
+                                        openid_hint,
+                                        waiting_lbl,
+                                        cancel_wait_lbl,
+                                        or_manual,
+                                        field_label,
+                                        placeholder,
+                                        btn_paste,
+                                        tut_title,
+                                        step1,
+                                        step2,
+                                        step3,
+                                        open_acc_lbl,
+                                    ) = match lang {
+                                        AppLanguage::PtBr => (
+                                            "Entrar com a Steam ↗",
+                                            "Abre o login oficial da Steam no navegador — sem precisar copiar ID.",
+                                            "Aguardando confirmação no navegador...",
+                                            "Cancelar",
+                                            "OU USE SEU STEAMID64",
+                                            "STEAMID64 (17 DÍGITOS)",
+                                            "Ex: 76561198000000000",
+                                            "Colar",
+                                            "COMO ENCONTRAR SEU STEAMID64",
+                                            "Abra a Steam, clique no seu nome no canto superior direito e acesse \"Detalhes da conta\".",
+                                            "Logo abaixo do seu nome de usuário, copie o número de 17 dígitos em \"ID Steam\".",
+                                            "Certifique-se de que \"Detalhes de jogos\" esteja como Público em Editar perfil → Privacidade.",
+                                            "Abrir Detalhes da conta na Steam ↗",
                                         ),
-                                )
-                                // Independence note
-                                .child(
+                                        AppLanguage::EsEs => (
+                                            "Iniciar sesión con Steam ↗",
+                                            "Abre el inicio oficial de Steam en el navegador, sin copiar tu ID.",
+                                            "Esperando confirmación en el navegador...",
+                                            "Cancelar",
+                                            "O USA TU STEAMID64",
+                                            "STEAMID64 (17 DÍGITOS)",
+                                            "Ej: 76561198000000000",
+                                            "Pegar",
+                                            "CÓMO ENCONTRAR TU STEAMID64",
+                                            "Abre Steam, haz clic en tu nombre arriba a la derecha y entra en \"Detalles de la cuenta\".",
+                                            "Debajo de tu nombre de usuario, copia el número de 17 dígitos en \"ID de Steam\".",
+                                            "Asegúrate de que \"Detalles de juegos\" esté en Público en Editar perfil → Privacidad.",
+                                            "Abrir Detalles de la cuenta en Steam ↗",
+                                        ),
+                                        AppLanguage::JaJp => (
+                                            "Steamでサインイン ↗",
+                                            "ブラウザで公式Steamログインを開きます（ID入力不要）。",
+                                            "ブラウザでの認証を待機中...",
+                                            "キャンセル",
+                                            "またはSTEAMID64を入力",
+                                            "STEAMID64（17桁）",
+                                            "例: 76561198000000000",
+                                            "貼り付け",
+                                            "STEAMID64の確認方法",
+                                            "Steamを開き、右上のユーザー名をクリックして「アカウント詳細」を開きます。",
+                                            "ユーザー名の下に表示される17桁の「Steam ID」をコピーしてください。",
+                                            "プロフィール編集 → プライバシー設定で「ゲームの詳細」が「公開」になっていることを確認してください。",
+                                            "Steamアカウント詳細を開く ↗",
+                                        ),
+                                        _ => (
+                                            "Sign in with Steam ↗",
+                                            "Opens official Steam sign-in in your browser — no need to copy your ID.",
+                                            "Waiting for confirmation in browser...",
+                                            "Cancel",
+                                            "OR USE YOUR STEAMID64",
+                                            "STEAMID64 (17 DIGITS)",
+                                            "e.g. 76561198000000000",
+                                            "Paste",
+                                            "HOW TO FIND YOUR STEAMID64",
+                                            "Open Steam, click your username in the top-right corner, and go to \"Account details\".",
+                                            "Right under your username, copy the 17-digit number labeled \"Steam ID\".",
+                                            "Make sure \"Game details\" is set to Public under Edit Profile → Privacy Settings.",
+                                            "Open Steam Account Details ↗",
+                                        ),
+                                    };
+
+                                    let steps = [("1", step1), ("2", step2), ("3", step3)];
+
                                     div()
-                                        .text_xs()
-                                        .text_color(rgb(STEAM_TEXT_MUTED))
-                                        .child(tip),
-                                ),
+                                        .p(px(20.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(14.0))
+                                        .when_some(self.error_message.clone(), |el, err| {
+                                            el.child(
+                                                div()
+                                                    .px(px(12.0))
+                                                    .py(px(8.0))
+                                                    .rounded_sm()
+                                                    .bg(rgb(STEAM_DANGER_BG))
+                                                    .border_1()
+                                                    .border_color(rgb(STEAM_DANGER_BORDER))
+                                                    .text_xs()
+                                                    .text_color(rgb(0xffd0d0))
+                                                    .child(err),
+                                            )
+                                        })
+                                        // Steam OpenID 2.0 Sign-In
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(8.0))
+                                                .child(if self.is_steam_login_waiting {
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(40.0))
+                                                        .px(px(14.0))
+                                                        .rounded_sm()
+                                                        .bg(rgb(0x1f3447))
+                                                        .border_1()
+                                                        .border_color(rgb(STEAM_BLUE))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(10.0))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(8.0))
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(8.0))
+                                                                        .h(px(8.0))
+                                                                        .rounded_full()
+                                                                        .bg(rgb(STEAM_SALE_LIME))
+                                                                        .with_animation(
+                                                                            "steam-login-pulse",
+                                                                            Animation::new(
+                                                                                Duration::from_millis(
+                                                                                    900,
+                                                                                ),
+                                                                            )
+                                                                            .repeat(),
+                                                                            |dot, delta| {
+                                                                                let alpha = if delta
+                                                                                    < 0.5
+                                                                                {
+                                                                                    0.35 + delta
+                                                                                        * 1.3
+                                                                                } else {
+                                                                                    1.0 - (delta
+                                                                                        - 0.5)
+                                                                                        * 1.3
+                                                                                };
+                                                                                dot.opacity(
+                                                                                    alpha.clamp(
+                                                                                        0.3, 1.0,
+                                                                                    ),
+                                                                                )
+                                                                            },
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(rgb(STEAM_TEXT))
+                                                                        .child(waiting_lbl),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("btn-cancel-steam-openid")
+                                                                .px(px(9.0))
+                                                                .py(px(4.0))
+                                                                .rounded_sm()
+                                                                .bg(rgb(STEAM_BTN_SEC))
+                                                                .hover(|s| {
+                                                                    s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                                                        .text_color(rgb(STEAM_TEXT))
+                                                                })
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .text_color(rgb(STEAM_TEXT_SEC))
+                                                                .on_click(cx.listener(
+                                                                    |this, _ev, _w, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.cancel_steam_openid_login();
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(cancel_wait_lbl),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .id("btn-steam-openid-login")
+                                                                .w_full()
+                                                                .h(px(40.0))
+                                                                .rounded_sm()
+                                                                .bg(rgb(STEAM_GREEN_BTN))
+                                                                .border_1()
+                                                                .border_color(rgb(0x7ca61c))
+                                                                .hover(|s| {
+                                                                    s.bg(rgb(STEAM_GREEN_BTN_HOVER))
+                                                                })
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(rgb(0xe8f9c8))
+                                                                .on_click(cx.listener(
+                                                                    Self::on_steam_openid_login_click,
+                                                                ))
+                                                                .child(btn_steam_login),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                                .child(openid_hint),
+                                                        )
+                                                        .into_any_element()
+                                                })
+                                                .child(
+                                                    div()
+                                                        .pt(px(4.0))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(10.0))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .h(px(1.0))
+                                                                .bg(rgb(0x26394d)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                                .child(or_manual),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .h(px(1.0))
+                                                                .bg(rgb(0x26394d)),
+                                                        ),
+                                                ),
+                                        )
+                                        // Manual SteamID64 input
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(STEAM_BLUE))
+                                                        .child(field_label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("steam-id-modal-input")
+                                                        .w_full()
+                                                        .h(px(38.0))
+                                                        .pl(px(12.0))
+                                                        .pr(px(5.0))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .rounded_sm()
+                                                        .bg(rgb(STEAM_INPUT_BG))
+                                                        .border_1()
+                                                        .border_color(if is_focused {
+                                                            rgb(STEAM_BLUE)
+                                                        } else {
+                                                            rgb(STEAM_BORDER)
+                                                        })
+                                                        .hover(|s| {
+                                                            s.border_color(if is_focused {
+                                                                rgb(STEAM_BLUE)
+                                                            } else {
+                                                                rgb(0x4b7496)
+                                                            })
+                                                        })
+                                                        .cursor_text()
+                                                        .track_focus(&self.steam_input.focus)
+                                                        .on_key_down(
+                                                            cx.listener(
+                                                                Self::on_steam_input_key_down,
+                                                            ),
+                                                        )
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, ev, window, cx| {
+                                                                cx.stop_propagation();
+                                                                window
+                                                                    .focus(&this.steam_input.focus);
+                                                                this.steam_input
+                                                                    .handle_mouse_down(ev);
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .on_mouse_move(cx.listener(
+                                                            |this, ev, _w, cx| {
+                                                                if this
+                                                                    .steam_input
+                                                                    .handle_mouse_move(ev)
+                                                                {
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .on_mouse_up(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _ev, _w, _cx| {
+                                                                this.steam_input.handle_mouse_up();
+                                                            }),
+                                                        )
+                                                        .on_mouse_up_out(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _ev, _w, _cx| {
+                                                                this.steam_input.handle_mouse_up();
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            self.steam_input.render_canvas(
+                                                                placeholder,
+                                                                is_focused,
+                                                            ),
+                                                        )
+                                                        .when(!is_empty, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .id("btn-clear-steam-id")
+                                                                    .w(px(20.0))
+                                                                    .h(px(20.0))
+                                                                    .flex_shrink_0()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .rounded_sm()
+                                                                    .hover(|s| {
+                                                                        s.bg(rgb(
+                                                                            STEAM_BTN_SEC_HOVER,
+                                                                        ))
+                                                                        .text_color(rgb(STEAM_TEXT))
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(
+                                                                        STEAM_TEXT_MUTED,
+                                                                    ))
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, window, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.steam_input
+                                                                                .clear();
+                                                                            window.focus(
+                                                                                &this
+                                                                                    .steam_input
+                                                                                    .focus,
+                                                                            );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child("×"),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .id("btn-paste-inside")
+                                                                .h(px(26.0))
+                                                                .px(px(10.0))
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .rounded_sm()
+                                                                .bg(rgb(STEAM_BTN_SEC))
+                                                                .hover(|s| {
+                                                                    s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                                                        .text_color(rgb(STEAM_TEXT))
+                                                                })
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(STEAM_BLUE))
+                                                                .on_click(cx.listener(
+                                                                    |this, ev, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.on_steam_paste_click(
+                                                                            ev, window, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(btn_paste),
+                                                        ),
+                                                ),
+                                        )
+                                        // Tutorial Card
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .p(px(14.0))
+                                                .rounded_sm()
+                                                .bg(rgb(STEAM_SUBHEADER))
+                                                .border_1()
+                                                .border_color(rgb(0x233547))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(9.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(STEAM_TEXT_SEC))
+                                                        .child(tut_title),
+                                                )
+                                                .children(steps.into_iter().map(|(num, text)| {
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_start()
+                                                        .gap(px(10.0))
+                                                        .child(
+                                                            div()
+                                                                .w(px(18.0))
+                                                                .h(px(18.0))
+                                                                .flex_shrink_0()
+                                                                .rounded_full()
+                                                                .bg(rgb(0x243b52))
+                                                                .border_1()
+                                                                .border_color(rgb(STEAM_BORDER))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(rgb(STEAM_BLUE))
+                                                                .child(num),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .w_0()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .text_color(rgb(STEAM_TEXT_SEC))
+                                                                .child(text),
+                                                        )
+                                                }))
+                                                .child(
+                                                    div().pt(px(2.0)).child(
+                                                        div()
+                                                            .id("link-steam-account-details")
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(STEAM_BLUE))
+                                                            .hover(|s| {
+                                                                s.text_color(rgb(STEAM_TEXT))
+                                                            })
+                                                            .on_click(|_ev, _w, cx| {
+                                                                cx.stop_propagation();
+                                                                cx.open_url("https://store.steampowered.com/account/");
+                                                            })
+                                                            .child(open_acc_lbl),
+                                                    ),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                }),
                         )
                         // Footer
                         .child(
                             div()
                                 .px(px(20.0))
                                 .py(px(14.0))
+                                .flex_shrink_0()
                                 .bg(rgb(STEAM_SUBHEADER))
                                 .border_t_1()
                                 .border_color(rgb(0x232f3e))
@@ -3954,7 +5275,7 @@ impl WishlistApp {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(10.0))
-                                .child(if has_linked {
+                                .child(if has_linked && !self.is_linking_steam && !self.confirm_unlink_steam {
                                     div()
                                         .id("btn-unlink-steam")
                                         .h(px(34.0))
@@ -3969,7 +5290,10 @@ impl WishlistApp {
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(0xffb4b4))
-                                        .on_click(cx.listener(Self::on_unlink_steam_account))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.confirm_unlink_steam = true;
+                                            cx.notify();
+                                        }))
                                         .child(btn_unlink)
                                         .into_any_element()
                                 } else {
@@ -3981,9 +5305,9 @@ impl WishlistApp {
                                         .flex_row()
                                         .items_center()
                                         .gap(px(10.0))
-                                        .child(
+                                        .child(if self.confirm_unlink_steam {
                                             div()
-                                                .id("btn-steam-modal-cancel")
+                                                .id("btn-unlink-back")
                                                 .h(px(34.0))
                                                 .px(px(16.0))
                                                 .flex()
@@ -3999,29 +5323,96 @@ impl WishlistApp {
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(STEAM_TEXT_SEC))
-                                                .on_click(cx.listener(Self::on_close_steam_modal))
-                                                .child(btn_cancel),
-                                        )
-                                        .child(
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.confirm_unlink_steam = false;
+                                                    cx.notify();
+                                                }))
+                                                .child(btn_back)
+                                                .into_any_element()
+                                        } else {
                                             div()
-                                                .id("btn-steam-modal-confirm")
+                                                .id("btn-steam-modal-cancel")
                                                 .h(px(34.0))
-                                                .px(px(18.0))
+                                                .px(px(16.0))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .rounded_sm()
-                                                .bg(rgb(STEAM_BLUE_BTN))
-                                                .hover(|s| s.bg(rgb(STEAM_BLUE_BTN_HOVER)))
+                                                .bg(if has_linked && !self.is_linking_steam {
+                                                    rgb(STEAM_BLUE_BTN)
+                                                } else {
+                                                    rgb(STEAM_BTN_SEC)
+                                                })
+                                                .hover(|s| {
+                                                    if has_linked && !self.is_linking_steam {
+                                                        s.bg(rgb(STEAM_BLUE_BTN_HOVER))
+                                                    } else {
+                                                        s.bg(rgb(STEAM_BTN_SEC_HOVER))
+                                                            .text_color(rgb(STEAM_TEXT))
+                                                    }
+                                                })
                                                 .cursor_pointer()
                                                 .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(STEAM_TEXT))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    this.start_steam_account_sync(cx);
-                                                }))
-                                                .child(btn_confirm),
-                                        ),
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if has_linked && !self.is_linking_steam {
+                                                    rgb(STEAM_TEXT)
+                                                } else {
+                                                    rgb(STEAM_TEXT_SEC)
+                                                })
+                                                .on_click(cx.listener(Self::on_close_steam_modal))
+                                                .child(if has_linked && !self.is_linking_steam {
+                                                    btn_close
+                                                } else {
+                                                    btn_cancel
+                                                })
+                                                .into_any_element()
+                                        })
+                                        .when(self.confirm_unlink_steam, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("btn-confirm-unlink-steam")
+                                                    .h(px(34.0))
+                                                    .px(px(16.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded_sm()
+                                                    .bg(rgb(0xa82832))
+                                                    .hover(|s| s.bg(rgb(0xc9323e)))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(STEAM_TEXT))
+                                                    .on_click(
+                                                        cx.listener(Self::on_unlink_steam_account),
+                                                    )
+                                                    .child(btn_confirm_unlink),
+                                            )
+                                        })
+                                        .when(!has_linked && !self.is_linking_steam, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("btn-steam-modal-confirm")
+                                                    .h(px(34.0))
+                                                    .px(px(18.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded_sm()
+                                                    .bg(rgb(STEAM_BLUE_BTN))
+                                                    .hover(|s| s.bg(rgb(STEAM_BLUE_BTN_HOVER)))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(STEAM_TEXT))
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _w, cx| {
+                                                            this.start_steam_account_sync(cx);
+                                                        },
+                                                    ))
+                                                    .child(btn_confirm),
+                                            )
+                                        }),
                                 ),
                         )
                         .with_animation(
@@ -4103,6 +5494,9 @@ impl WishlistApp {
                     div()
                         .id("remove-synced-dialog")
                         .w(px(470.0))
+                        .max_h(relative(0.88))
+                        .flex()
+                        .flex_col()
                         .rounded_sm()
                         .bg(rgb(STEAM_BG))
                         .border_1()
@@ -4292,6 +5686,9 @@ impl WishlistApp {
                     div()
                         .id("clear-modal-dialog")
                         .w(px(440.0))
+                        .max_h(relative(0.88))
+                        .flex()
+                        .flex_col()
                         .rounded_sm()
                         .bg(rgb(STEAM_BG))
                         .border_1()
@@ -4691,16 +6088,14 @@ impl WishlistApp {
                                     .justify_between()
                                     .gap(px(6.0))
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(STEAM_TEXT))
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .child(game.display_name()),
+                                        div().flex_1().min_w_0().child(marquee_text(
+                                            game.display_name(),
+                                            px(14.0),
+                                            px(20.0),
+                                            FontWeight::BOLD,
+                                            STEAM_TEXT,
+                                            if is_best_ever { 0x13293d } else { STEAM_CARD_BG },
+                                        )),
                                     )
                                     .child(
                                         div()
@@ -4823,20 +6218,22 @@ impl WishlistApp {
                                                         .text_color(rgb(STEAM_TEXT_MUTED))
                                                         .child(record_lbl),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(if is_best_ever {
-                                                            rgb(STEAM_BLUE)
-                                                        } else {
-                                                            rgb(STEAM_TEXT_SEC)
-                                                        })
-                                                        .overflow_hidden()
-                                                        .text_ellipsis()
-                                                        .whitespace_nowrap()
-                                                        .child(hist),
-                                                ),
+                                                .child(marquee_text(
+                                                    hist,
+                                                    px(12.0),
+                                                    px(16.0),
+                                                    FontWeight::MEDIUM,
+                                                    if is_best_ever {
+                                                        STEAM_BLUE
+                                                    } else {
+                                                        STEAM_TEXT_SEC
+                                                    },
+                                                    if is_best_ever {
+                                                        0x13293d
+                                                    } else {
+                                                        STEAM_CARD_BG
+                                                    },
+                                                )),
                                         )
                                     }),
                             )

@@ -4,8 +4,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Bradovik"]
 license = "MIT"
-repository = "https://github.com/bradovik/waitlist"
-homepage = "https://github.com/bradovik/waitlist"
+repository = "https://github.com/bradovik/steam-waitlist"
 description = "Fast, native Steam wishlist & price drop tracker built with Rust and GPUI."
 
 [dependencies]
@@ -19,6 +18,9 @@ ureq = { version = "2", features = ["json"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = "0.19"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Workaround: gpui 0.2.2 pulls an older `xattr` crate that expects `libc::ENOATTR` on Linux,

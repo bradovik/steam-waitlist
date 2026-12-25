@@ -11,14 +11,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/bradovik/waitlist/releases/latest">
-    <img src="https://img.shields.io/github/v/release/bradovik/waitlist?style=flat-square&color=1a9fff&label=Release" alt="Latest Release" />
+  <a href="https://github.com/bradovik/steam-waitlist/releases/latest">
+    <img src="https://img.shields.io/github/v/release/bradovik/steam-waitlist?style=flat-square&color=1a9fff&label=Release" alt="Latest Release" />
   </a>
   <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI-66c0f4?style=flat-square&logo=rust" alt="Rust + GPUI" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-4c6b22?style=flat-square" alt="Platforms" />
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-beee11?style=flat-square" alt="MIT License" />
   </a>
+</p>
+
+<p align="center">
+  <img src="assets/preview.png" alt="Waitlist App Preview" width="100%" />
 </p>
 
 </div>
@@ -54,7 +58,7 @@ While there are great websites that let you check historical lows **one game at 
 
 ## 📦 Download & Install
 
-Grab the latest prebuilt release for your platform from the [**Releases**](https://github.com/bradovik/waitlist/releases/latest) page:
+Grab the latest prebuilt release for your platform from the [**Releases**](https://github.com/bradovik/steam-waitlist/releases/latest) page:
 
 | Platform | Architecture | Download |
 | :--- | :--- | :--- |
@@ -75,8 +79,8 @@ Grab the latest prebuilt release for your platform from the [**Releases**](https
 Make sure you have the [Rust toolchain](https://rustup.rs) installed:
 
 ```bash
-git clone https://github.com/bradovik/waitlist.git
-cd waitlist
+git clone https://github.com/bradovik/steam-waitlist.git
+cd steam-waitlist
 cargo run --release
 ```
 

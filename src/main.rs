@@ -9,12 +9,16 @@ mod ui;
 
 use anyhow::Result;
 use gpui::{
-    px, size, App, AppContext, Application, AssetSource, Bounds, Entity, Global, SharedString,
-    TitlebarOptions, WindowBounds, WindowOptions,
+    actions, px, size, App, AppContext, Application, AssetSource, Bounds, Entity, Global,
+    KeyBinding, SharedString, TitlebarOptions, WindowBounds, WindowOptions,
 };
+#[cfg(target_os = "macos")]
+use gpui::{Menu, MenuItem};
 use std::borrow::Cow;
 use storage::Storage;
 use ui::WishlistApp;
+
+actions!(waitlist, [Quit]);
 
 struct EmbeddedAssets;
 
@@ -221,6 +225,22 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+
+        #[cfg(target_os = "macos")]
+        {
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus(vec![Menu {
+                name: "Waitlist".into(),
+                items: vec![MenuItem::action("Quit Waitlist", Quit)],
+            }]);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+        }
+
         let entity = cx.new(|cx| WishlistApp::new(storage.clone(), cx));
         cx.set_global(WaitlistGlobal { entity });
 

@@ -96,13 +96,27 @@ impl AppLanguage {
             AppLanguage::JaJp => format!("¥{}", major),
         }
     }
+
+    pub fn unknown_user_label(&self) -> &'static str {
+        match self {
+            AppLanguage::PtBr => "Desconhecido",
+            AppLanguage::EnUs | AppLanguage::EnGb => "Unknown",
+            AppLanguage::EsEs => "Desconocido",
+            AppLanguage::JaJp => "不明",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NotificationMode {
     Off,
-    OnAnySale,
-    OnBestPriceOnly,
+    #[serde(alias = "OnAnySale")]
+    AllSales,
+    FavoritesOnly,
+    #[serde(alias = "OnBestPriceOnly")]
+    BestPrice,
+    Discount50,
+    Discount75,
 }
 
 impl Default for NotificationMode {
@@ -160,6 +174,9 @@ pub struct PriceInfo {
     pub historical_max_discount: Option<u32>,
     /// Unix timestamp of when the historical low occurred
     pub historical_low_date: Option<i64>,
+    /// Last time CheapShark was queried for this game (used for 24h cooldown when not found)
+    #[serde(default)]
+    pub historical_checked_at: Option<DateTime<Utc>>,
     /// Lowest Steam price in cents observed locally across refreshes
     pub lowest_observed_cents: Option<u64>,
 }
@@ -335,6 +352,10 @@ fn default_auto_refresh_minutes() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppState {
     pub steam_id: String,
+    #[serde(default)]
+    pub steam_persona_name: Option<String>,
+    #[serde(default)]
+    pub steam_avatar_path: Option<PathBuf>,
     pub last_updated_at: Option<DateTime<Utc>>,
     pub usd_to_brl: Option<f64>,
     #[serde(default)]
@@ -352,6 +373,8 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             steam_id: String::new(),
+            steam_persona_name: None,
+            steam_avatar_path: None,
             last_updated_at: None,
             usd_to_brl: None,
             language: AppLanguage::default(),
