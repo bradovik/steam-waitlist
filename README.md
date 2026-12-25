@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20GPUI-66c0f4?style=flat-square&logo=rust" alt="Rust + GPUI" />
   <img src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-4c6b22?style=flat-square" alt="Platforms" />
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-beee11?style=flat-square&color=beee11" alt="MIT License" />
+    <img src="https://img.shields.io/badge/License-All%20Rights%20Reserved-c93b46?style=flat-square" alt="All Rights Reserved" />
   </a>
 </p>
 
@@ -66,7 +66,7 @@ Grab the latest prebuilt release for your platform from the [**Releases**](https
 | **Windows** | x64 | `Waitlist-windows-x64.zip` |
 | **Linux** | x64 | `Waitlist-linux-x64.tar.gz` |
 
-> **macOS Gatekeeper note:** Because this is a free open-source release without a paid Apple Developer certificate, macOS may block the first launch (*"Apple could not verify..."*). After dragging `Waitlist.app` to `/Applications`, either open **System Settings → Privacy & Security → Open Anyway**, or run:
+> **macOS Gatekeeper note:** Because this is a free community release without a paid Apple Developer certificate, macOS may block the first launch (*"Apple could not verify..."*). After dragging `Waitlist.app` to `/Applications`, either open **System Settings → Privacy & Security → Open Anyway**, or run:
 > ```bash
 > xattr -cr /Applications/Waitlist.app
 > ```
@@ -104,7 +104,7 @@ sudo apt-get install -y \
 
 ## 🔒 Privacy & Transparency
 
-- **100% local & open source** — Waitlist never sees your Steam password, cookies, or private credentials, and requires zero API keys.
+- **100% local & transparent** — Waitlist never sees your Steam password, cookies, or private credentials, and requires zero API keys. The source code is publicly auditable on GitHub.
 - Only queries public endpoints: Steam OpenID 2.0 (identity verification only), Steam Store API, `IWishlistService/GetWishlist/v1` (public wishlists), CheapShark public API, and open exchange rates.
 - All release binaries are compiled publicly via [GitHub Actions](.github/workflows/release.yml).
 
@@ -112,6 +112,7 @@ sudo apt-get install -y \
 
 ## 📄 License & Credits
 
-Created by **[Bradovik](https://github.com/bradovik)** · Released under the [MIT License](LICENSE).
+Created by **[Bradovik](https://github.com/bradovik)** · **All Rights Reserved** ([LICENSE](LICENSE)).
+Free for personal, non-commercial use. Copying, modifying, redistributing, or commercial use without prior written permission is prohibited.
 
-<sub>Waitlist is an independent open-source project and is not affiliated with Valve Corporation or Steam.</sub>
+<sub>Waitlist is an independent project and is not affiliated with Valve Corporation or Steam.</sub>

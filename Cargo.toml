@@ -3,7 +3,7 @@ name = "waitlist"
 version = "0.1.4"
 edition = "2021"
 authors = ["Bradovik"]
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/bradovik/steam-waitlist"
 description = "Fast, native Steam wishlist & price drop tracker built with Rust and GPUI."
 
