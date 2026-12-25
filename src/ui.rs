@@ -164,8 +164,7 @@ struct GameFetchResult {
     appid: u64,
     details: Result<api::SteamAppDetails, String>,
     cover_path: Option<PathBuf>,
-    /// `Ok(Some(info))` = found; `Ok(None)` = cleanly not found (apply 24h cooldown); `Err(())` = rate-limit/network error (retry next refresh)
-    historical_low: Result<Option<api::HistoricalLowInfo>, ()>,
+    historical_low: Option<api::CheapSharkLookup>,
 }
 
 fn marquee_epoch() -> &'static Instant {
@@ -362,6 +361,7 @@ pub struct WishlistApp {
     open_menu: OpenMenu,
     is_syncing: bool,
     status_message: Option<String>,
+    rate_limit_notice: Option<String>,
     error_message: Option<String>,
     progress_done: usize,
     progress_total: usize,
@@ -409,6 +409,7 @@ impl WishlistApp {
             open_menu: OpenMenu::None,
             is_syncing: false,
             status_message: None,
+            rate_limit_notice: None,
             error_message: None,
             progress_done: 0,
             progress_total: 0,
@@ -752,7 +753,7 @@ impl WishlistApp {
                         }
                     }
                     let historical_low =
-                        api::fetch_historical_low(appid, Some(&title_for_hist)).map_err(|_| ());
+                        Some(api::fetch_historical_low(appid, Some(&title_for_hist)));
                     (
                         rate,
                         GameFetchResult {
@@ -1069,12 +1070,13 @@ impl WishlistApp {
         let mut manual_order: Vec<u64> = Vec::new();
         let mut old_steam_by_id: HashMap<u64, WishlistGame> = HashMap::new();
 
-        let is_same_account = app.state.steam_id == steam_id;
+        // Always preserve previously loaded games by AppID (names, covers, historical lows)
+        // even after unlinking and re-linking, so re-syncing is instantaneous!
         for game in app.state.games.drain(..) {
             if game.source == GameSource::Manual {
                 manual_order.push(game.appid);
                 manual_by_id.insert(game.appid, game);
-            } else if is_same_account {
+            } else {
                 old_steam_by_id.insert(game.appid, game);
             }
         }
@@ -1135,6 +1137,7 @@ impl WishlistApp {
         self.is_linking_steam = true;
         self.is_syncing = true;
         self.error_message = None;
+        self.rate_limit_notice = None;
         self.progress_done = 0;
         self.progress_total = 0;
         self.status_message = Some(match lang {
@@ -1270,6 +1273,7 @@ impl WishlistApp {
 
         self.is_syncing = true;
         self.error_message = None;
+        self.rate_limit_notice = None;
         self.progress_done = 0;
         self.progress_total = self.state.games.len();
         self.status_message = Some(match (lang, is_auto) {
@@ -1455,105 +1459,21 @@ impl WishlistApp {
                 }
             }
 
-            // Stage 2: Enrich any newly added / pending games
-            if !pending_ids.is_empty() {
-                Self::run_progressive_enrichment(this.clone(), cx, storage, pending_ids, lang)
-                    .await;
-            }
-
-            // Stage 3: Retry missing RECORDE (historical low) for paid games that previously
-            // hit CheapShark rate-limits or transient network errors (respecting a 24h cooldown
-            // for games that CheapShark cleanly reported as not found).
-            let now = Utc::now();
-            let missing_hist: Vec<(u64, Option<String>)> = match this.update(&mut *cx, |app, _cx| {
-                app.state
-                    .games
-                    .iter()
-                    .filter(|g| {
-                        let cooldown_elapsed = g
-                            .price
-                            .historical_checked_at
-                            .map(|ts| now - ts >= chrono::Duration::hours(24))
-                            .unwrap_or(true);
-                        matches!(g.status, LoadStatus::Loaded)
-                            && !g.price.is_free
-                            && g.price.base_cents.is_some()
-                            && g.price.historical_low_usd.is_none()
-                            && g.price.historical_max_discount.is_none()
-                            && cooldown_elapsed
-                    })
-                    .map(|g| (g.appid, g.name.clone()))
-                    .collect()
-            }) {
-                Ok(v) => v,
-                Err(_) => return,
+            // Stage 2: Enrich any newly added / pending games (Steam Phase 1 + CheapShark Phase 2)
+            let rate_limited = if !pending_ids.is_empty() {
+                Self::run_progressive_enrichment(this.clone(), cx, storage, pending_ids, lang).await
+            } else {
+                Self::run_cheapshark_records_phase(this.clone(), cx).await
             };
-
-            if !missing_hist.is_empty() {
-                let total_missing = missing_hist.len();
-                for (idx, (appid, title)) in missing_hist.into_iter().enumerate() {
-                    let _ = this.update(&mut *cx, |app, cx| {
-                        app.is_syncing = true;
-                        app.progress_done = idx;
-                        app.progress_total = total_missing;
-                        app.status_message = Some(match app.lang() {
-                            AppLanguage::PtBr => {
-                                format!("Buscando recordes ({}/{})...", idx + 1, total_missing)
-                            }
-                            AppLanguage::EsEs => {
-                                format!("Buscando récords ({}/{})...", idx + 1, total_missing)
-                            }
-                            AppLanguage::JaJp => {
-                                format!("最安値を取得中 ({}/{})...", idx + 1, total_missing)
-                            }
-                            _ => format!("Fetching records ({}/{})...", idx + 1, total_missing),
-                        });
-                        cx.notify();
-                    });
-
-                    let hist_res = cx
-                        .background_executor()
-                        .spawn(async move {
-                            api::fetch_historical_low(appid, title.as_deref()).map_err(|_| ())
-                        })
-                        .await;
-
-                    let ok = this.update(&mut *cx, |app, cx| {
-                        if let Ok(maybe_h) = hist_res {
-                            if let Some(game) =
-                                app.state.games.iter_mut().find(|g| g.appid == appid)
-                            {
-                                game.price.historical_checked_at = Some(Utc::now());
-                                if let Some(h) = maybe_h {
-                                    game.price.historical_low_usd =
-                                        h.price_usd.or(game.price.historical_low_usd);
-                                    game.price.historical_max_discount = h
-                                        .max_discount_percent
-                                        .or(game.price.historical_max_discount);
-                                    game.price.historical_low_date =
-                                        h.date.or(game.price.historical_low_date);
-                                }
-                                app.persist_state();
-                            }
-                        }
-                        app.progress_done = idx + 1;
-                        cx.notify();
-                    });
-                    if ok.is_err() {
-                        return;
-                    }
-
-                    if idx + 1 < total_missing {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(550))
-                            .await;
-                    }
-                }
-            }
 
             let _ = this.update(&mut *cx, |app, cx| {
                 app.is_syncing = false;
                 app.state.last_updated_at = Some(Utc::now());
+                app.rate_limit_notice = if rate_limited {
+                    Some(Self::cheapshark_rate_limit_notice(app.lang()))
+                } else {
+                    None
+                };
                 app.status_message = Some(match app.lang() {
                     AppLanguage::PtBr => format!(
                         "Atualizado ({} em promoção).",
@@ -1642,6 +1562,7 @@ impl WishlistApp {
         self.sort = SortMode::WishlistOrder;
         self.progress_done = 0;
         self.progress_total = 0;
+        self.rate_limit_notice = None;
         self.error_message = None;
         self.status_message = Some(match keep_lang {
             AppLanguage::PtBr => "Waitlist limpa.".to_string(),
@@ -1791,6 +1712,7 @@ impl WishlistApp {
         let lang = self.lang();
         self.is_syncing = true;
         self.error_message = None;
+        self.rate_limit_notice = None;
         self.progress_done = 0;
         self.progress_total = targets.len();
 
@@ -1830,20 +1752,22 @@ impl WishlistApp {
                         };
 
                     match result.historical_low {
-                        Ok(Some(hist)) => {
+                        Some(api::CheapSharkLookup::Found(hist)) => {
                             new_price.historical_low_usd = hist.price_usd.or(prev_hist_usd);
                             new_price.historical_max_discount =
                                 hist.max_discount_percent.or(prev_hist_max_disc);
                             new_price.historical_low_date = hist.date.or(prev_hist_date);
                             new_price.historical_checked_at = Some(Utc::now());
                         }
-                        Ok(None) => {
+                        Some(api::CheapSharkLookup::NotFound) => {
                             new_price.historical_low_usd = prev_hist_usd;
                             new_price.historical_max_discount = prev_hist_max_disc;
                             new_price.historical_low_date = prev_hist_date;
                             new_price.historical_checked_at = Some(Utc::now());
                         }
-                        Err(()) => {
+                        Some(api::CheapSharkLookup::RateLimited)
+                        | Some(api::CheapSharkLookup::Error)
+                        | None => {
                             new_price.historical_low_usd = prev_hist_usd;
                             new_price.historical_max_discount = prev_hist_max_disc;
                             new_price.historical_low_date = prev_hist_date;
@@ -1864,32 +1788,53 @@ impl WishlistApp {
         }
     }
 
+    fn cheapshark_rate_limit_notice(lang: AppLanguage) -> String {
+        match lang {
+            AppLanguage::PtBr => "Limite temporário da API de histórico (CheapShark) — alguns recordes serão carregados na próxima atualização.".to_string(),
+            AppLanguage::EsEs => "Límite temporal de CheapShark — algunos récords se cargarán en la próxima actualización.".to_string(),
+            AppLanguage::JaJp => "CheapSharkのレート制限中 — 一部の最安値は次回更新時に自動取得されます。".to_string(),
+            _ => "CheapShark historical price limit reached — remaining all-time lows will load on the next refresh.".to_string(),
+        }
+    }
+
+    /// Phase 1 (Steam ONLY — fast, never blocked by CheapShark):
+    /// Fetches Steam game details + cover images, then runs Phase 2 (batched CheapShark records).
+    /// Returns `true` if CheapShark hit a temporary rate limit during Phase 2.
     async fn run_progressive_enrichment(
         this: gpui::WeakEntity<Self>,
         cx: &mut gpui::AsyncApp,
         storage: Storage,
         targets: Vec<u64>,
         lang: AppLanguage,
-    ) {
+    ) -> bool {
         let total = targets.len();
 
         for (index, appid) in targets.into_iter().enumerate() {
-            let (existing_cover, existing_name) = match this.update(&mut *cx, |app, cx| {
+            let existing_cover = match this.update(&mut *cx, |app, cx| {
                 let mut cover = None;
-                let mut name = None;
                 if let Some(game) = app.state.games.iter_mut().find(|g| g.appid == appid) {
                     if !matches!(game.status, LoadStatus::Loaded) {
                         game.status = LoadStatus::Loading;
                     }
                     cover = game.cover_path.clone().filter(|p| p.exists());
-                    name = game.name.clone();
                 }
-                app.status_message = Some(format!("{}/{}...", index + 1, total));
+                app.status_message = Some(match app.lang() {
+                    AppLanguage::PtBr => {
+                        format!("Etapa 1/2: Carregando jogos e preços ({}/{})...", index + 1, total)
+                    }
+                    AppLanguage::EsEs => {
+                        format!("Paso 1/2: Cargando juegos y precios ({}/{})...", index + 1, total)
+                    }
+                    AppLanguage::JaJp => {
+                        format!("ステップ 1/2: ゲーム情報を取得中 ({}/{})...", index + 1, total)
+                    }
+                    _ => format!("Step 1/2: Loading games & prices ({}/{})...", index + 1, total),
+                });
                 cx.notify();
-                (cover, name)
+                cover
             }) {
                 Ok(v) => v,
-                Err(_) => return,
+                Err(_) => return false,
             };
 
             let storage_clone = storage.clone();
@@ -1900,9 +1845,7 @@ impl WishlistApp {
                         api::fetch_steam_app_details(appid, lang).map_err(|e| e.to_string());
 
                     let mut cover_path = existing_cover;
-                    let mut title_for_hist = existing_name;
                     if let Ok(ref det) = details {
-                        title_for_hist = Some(det.name.clone());
                         if cover_path.is_none() {
                             if let Some(ref url) = det.header_image {
                                 if let Ok(bytes) = api::download_cover_image(url) {
@@ -1914,15 +1857,11 @@ impl WishlistApp {
                         }
                     }
 
-                    let historical_low =
-                        api::fetch_historical_low(appid, title_for_hist.as_deref())
-                            .map_err(|_| ());
-
                     GameFetchResult {
                         appid,
                         details,
                         cover_path,
-                        historical_low,
+                        historical_low: None,
                     }
                 })
                 .await;
@@ -1936,23 +1875,203 @@ impl WishlistApp {
             });
 
             if updated.is_err() {
-                return;
+                return false;
             }
 
             if index + 1 < total {
                 cx.background_executor()
-                    .timer(Duration::from_millis(300))
+                    .timer(Duration::from_millis(150))
                     .await;
             }
         }
 
+        // Phase 2: Fetch missing RECORDE values in batches with Circuit Breaker
+        let rate_limited = Self::run_cheapshark_records_phase(this.clone(), cx).await;
+
         let _ = this.update(&mut *cx, |app, cx| {
             app.is_syncing = false;
             app.state.last_updated_at = Some(Utc::now());
+            app.rate_limit_notice = if rate_limited {
+                Some(Self::cheapshark_rate_limit_notice(app.lang()))
+            } else {
+                None
+            };
             app.status_message = None;
             app.persist_state();
             cx.notify();
         });
+
+        rate_limited
+    }
+
+    /// Phase 2 (Batched CheapShark with Circuit Breaker):
+    /// Resolves CheapShark IDs and fetches up to 20 games' historical lows per single batch call.
+    /// Trips the circuit breaker immediately after 2 consecutive HTTP 429s so the app never stalls.
+    async fn run_cheapshark_records_phase(
+        this: gpui::WeakEntity<Self>,
+        cx: &mut gpui::AsyncApp,
+    ) -> bool {
+        let now = Utc::now();
+        let missing_hist: Vec<(u64, Option<String>)> = match this.update(&mut *cx, |app, _cx| {
+            app.state
+                .games
+                .iter()
+                .filter(|g| {
+                    let cooldown_elapsed = g
+                        .price
+                        .historical_checked_at
+                        .map(|ts| now - ts >= chrono::Duration::hours(24))
+                        .unwrap_or(true);
+                    matches!(g.status, LoadStatus::Loaded)
+                        && !g.price.is_free
+                        && g.price.base_cents.is_some()
+                        && g.price.historical_low_usd.is_none()
+                        && g.price.historical_max_discount.is_none()
+                        && cooldown_elapsed
+                })
+                .map(|g| (g.appid, g.name.clone()))
+                .collect()
+        }) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+
+        if missing_hist.is_empty() {
+            return false;
+        }
+
+        let total_missing = missing_hist.len();
+        let mut processed = 0usize;
+        let mut consecutive_429 = 0u32;
+
+        for chunk in missing_hist.chunks(20) {
+            let mut resolved_pairs: Vec<(u64, String)> = Vec::new();
+            let mut not_found_ids: Vec<u64> = Vec::new();
+
+            for (appid, title) in chunk {
+                let appid = *appid;
+                let title_clone = title.clone();
+                let current_idx = processed + 1;
+
+                let _ = this.update(&mut *cx, |app, cx| {
+                    app.is_syncing = true;
+                    app.progress_done = processed;
+                    app.progress_total = total_missing;
+                    app.status_message = Some(match app.lang() {
+                        AppLanguage::PtBr => format!(
+                            "Etapa 2/2: Carregando histórico de preços ({}/{})...",
+                            current_idx, total_missing
+                        ),
+                        AppLanguage::EsEs => format!(
+                            "Paso 2/2: Cargando historial de precios ({}/{})...",
+                            current_idx, total_missing
+                        ),
+                        AppLanguage::JaJp => format!(
+                            "ステップ 2/2: 価格履歴を取得中 ({}/{})...",
+                            current_idx, total_missing
+                        ),
+                        _ => format!(
+                            "Step 2/2: Loading price history ({}/{})...",
+                            current_idx, total_missing
+                        ),
+                    });
+                    cx.notify();
+                });
+
+                let lookup_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        api::lookup_cheapshark_game_id(appid, title_clone.as_deref())
+                    })
+                    .await;
+
+                match lookup_res {
+                    Ok(Some(gid)) => {
+                        consecutive_429 = 0;
+                        resolved_pairs.push((appid, gid));
+                    }
+                    Ok(None) => {
+                        consecutive_429 = 0;
+                        not_found_ids.push(appid);
+                    }
+                    Err(api::CheapSharkErr::RateLimited) => {
+                        consecutive_429 += 1;
+                        if consecutive_429 >= 2 {
+                            // Flush any pairs already resolved in this chunk before tripping breaker
+                            break;
+                        }
+                    }
+                    Err(api::CheapSharkErr::Other) => {}
+                }
+
+                processed += 1;
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+            }
+
+            // Apply 24h cooldown for games cleanly reported as not found on CheapShark
+            if !not_found_ids.is_empty() {
+                let _ = this.update(&mut *cx, |app, _cx| {
+                    let ts = Utc::now();
+                    for appid in &not_found_ids {
+                        if let Some(g) = app.state.games.iter_mut().find(|g| g.appid == *appid) {
+                            g.price.historical_checked_at = Some(ts);
+                        }
+                    }
+                    app.persist_state();
+                });
+            }
+
+            // Single batch request for up to 20 games' historical low details!
+            if !resolved_pairs.is_empty() {
+                let gids: Vec<String> = resolved_pairs.iter().map(|(_, g)| g.clone()).collect();
+                let batch_res = cx
+                    .background_executor()
+                    .spawn(async move { api::fetch_cheapshark_batch_details(&gids) })
+                    .await;
+
+                match batch_res {
+                    Ok(details_map) => {
+                        let ok = this.update(&mut *cx, |app, cx| {
+                            let ts = Utc::now();
+                            for (appid, gid) in &resolved_pairs {
+                                if let Some(game) =
+                                    app.state.games.iter_mut().find(|g| g.appid == *appid)
+                                {
+                                    game.price.historical_checked_at = Some(ts);
+                                    if let Some(h) = details_map.get(gid) {
+                                        game.price.historical_low_usd =
+                                            h.price_usd.or(game.price.historical_low_usd);
+                                        game.price.historical_max_discount = h
+                                            .max_discount_percent
+                                            .or(game.price.historical_max_discount);
+                                        game.price.historical_low_date =
+                                            h.date.or(game.price.historical_low_date);
+                                    }
+                                }
+                            }
+                            app.progress_done = processed;
+                            app.persist_state();
+                            cx.notify();
+                        });
+                        if ok.is_err() {
+                            return false;
+                        }
+                    }
+                    Err(api::CheapSharkErr::RateLimited) => {
+                        return true;
+                    }
+                    Err(api::CheapSharkErr::Other) => {}
+                }
+            }
+
+            if consecutive_429 >= 2 {
+                return true;
+            }
+        }
+
+        false
     }
 
     /// Instant local search input for filtering games already in your Waitlist.
@@ -3576,6 +3695,7 @@ impl WishlistApp {
                                 )
                             }),
                     )
+                    // Compact Meta Row (last updated + active filter reset + idle status)
                     .child(
                         div()
                             .flex()
@@ -3615,97 +3735,278 @@ impl WishlistApp {
                                         )
                                     }),
                             )
-                            .when_some(self.status_message.clone(), |el, msg| {
-                                el.child(
+                            .when(!self.is_syncing, |row| {
+                                row.when_some(self.status_message.clone(), |el, msg| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(STEAM_TEXT_MUTED))
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(msg),
+                                    )
+                                })
+                            }),
+                    )
+                    // Dedicated Sync Progress Card (only visible while syncing)
+                    .when(self.is_syncing, |el| {
+                        let ratio = if self.progress_total > 0 {
+                            (self.progress_done as f32 / self.progress_total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let pct = (ratio * 100.0).round() as u32;
+                        let phase_label = self
+                            .status_message
+                            .clone()
+                            .unwrap_or_else(|| match lang {
+                                AppLanguage::PtBr => "Sincronizando...".to_string(),
+                                AppLanguage::EsEs => "Sincronizando...".to_string(),
+                                AppLanguage::JaJp => "同期中...".to_string(),
+                                _ => "Syncing...".to_string(),
+                            });
+
+                        el.child(
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(9.0))
+                                .rounded_sm()
+                                .bg(rgb(STEAM_SUBHEADER))
+                                .border_1()
+                                .border_color(rgb(0x28435c))
+                                .flex()
+                                .flex_col()
+                                .gap(px(7.0))
+                                .child(
                                     div()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(6.0))
-                                        .min_w_0()
-                                        .when(self.is_syncing, |row| {
-                                            row.child(
-                                                div()
-                                                    .w(px(7.0))
-                                                    .h(px(7.0))
-                                                    .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .bg(rgb(STEAM_BLUE))
-                                                    .with_animation(
-                                                        "sync-pulse-dot",
-                                                        Animation::new(Duration::from_millis(900))
-                                                            .repeat(),
-                                                        |dot, delta| {
-                                                            let alpha = if delta < 0.5 {
-                                                                0.35 + delta * 1.3
-                                                            } else {
-                                                                1.0 - (delta - 0.5) * 1.3
-                                                            };
-                                                            dot.opacity(alpha.clamp(0.3, 1.0))
-                                                        },
-                                                    ),
-                                            )
-                                        })
+                                        .justify_between()
+                                        .gap(px(10.0))
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(rgb(STEAM_TEXT_SEC))
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .child(msg),
-                                        ),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(rgb(STEAM_BLUE))
+                                                        .with_animation(
+                                                            "sync-pulse-dot",
+                                                            Animation::new(Duration::from_millis(
+                                                                900,
+                                                            ))
+                                                            .repeat(),
+                                                            |dot, delta| {
+                                                                let alpha = if delta < 0.5 {
+                                                                    0.35 + delta * 1.3
+                                                                } else {
+                                                                    1.0 - (delta - 0.5) * 1.3
+                                                                };
+                                                                dot.opacity(alpha.clamp(0.3, 1.0))
+                                                            },
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(STEAM_TEXT))
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .whitespace_nowrap()
+                                                        .child(phase_label),
+                                                ),
+                                        )
+                                        .when(self.progress_total > 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(STEAM_BLUE))
+                                                    .child(format!("{}%", pct)),
+                                            )
+                                        }),
                                 )
-                            }),
-                    )
-                    .when(self.is_syncing && self.progress_total > 0, |el| {
-                        let ratio =
-                            (self.progress_done as f32 / self.progress_total as f32).clamp(0.0, 1.0);
-                        el.child(
-                            div()
-                                .w_full()
-                                .h(px(3.0))
-                                .rounded_sm()
-                                .bg(rgb(STEAM_INPUT_BG))
-                                .overflow_hidden()
                                 .child(
                                     div()
-                                        .h_full()
-                                        .w(relative(ratio))
-                                        .bg(rgb(STEAM_BLUE))
-                                        .relative()
+                                        .w_full()
+                                        .h(px(5.0))
+                                        .rounded_full()
+                                        .bg(rgb(STEAM_INPUT_BG))
                                         .overflow_hidden()
-                                        .child(
+                                        .relative()
+                                        .child(if self.progress_total > 0 {
+                                            div()
+                                                .h_full()
+                                                .w(relative(ratio))
+                                                .rounded_full()
+                                                .bg(rgb(STEAM_BLUE))
+                                                .relative()
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .w(relative(0.4))
+                                                        .bg(rgba(0xffffff55))
+                                                        .with_animation(
+                                                            "progress-sheen",
+                                                            Animation::new(Duration::from_millis(
+                                                                1100,
+                                                            ))
+                                                            .repeat(),
+                                                            |bar, delta| {
+                                                                bar.left(relative(
+                                                                    -0.4 + delta * 1.5,
+                                                                ))
+                                                            },
+                                                        ),
+                                                )
+                                                .into_any_element()
+                                        } else {
                                             div()
                                                 .absolute()
                                                 .top_0()
                                                 .bottom_0()
-                                                .w(relative(0.4))
-                                                .bg(rgba(0xffffff55))
+                                                .w(relative(0.35))
+                                                .rounded_full()
+                                                .bg(rgb(STEAM_BLUE))
                                                 .with_animation(
-                                                    "progress-sheen",
-                                                    Animation::new(Duration::from_millis(1100))
+                                                    "progress-indeterminate",
+                                                    Animation::new(Duration::from_millis(1200))
                                                         .repeat(),
                                                     |bar, delta| {
-                                                        bar.left(relative(-0.4 + delta * 1.5))
+                                                        bar.left(relative(-0.35 + delta * 1.35))
                                                     },
-                                                ),
-                                        ),
+                                                )
+                                                .into_any_element()
+                                        }),
                                 ),
                         )
                     })
+                    // Dedicated Rate-Limit Warning Banner (full text, amber accent, dismissible)
+                    .when_some(self.rate_limit_notice.clone(), |el, notice| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded_sm()
+                                .bg(rgba(0xf5c51814))
+                                .border_1()
+                                .border_l(px(3.0))
+                                .border_color(rgba(0xf5c51866))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(STEAM_STAR_GOLD))
+                                                .child("⚠"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .w_0()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(rgb(0xf6e3a1))
+                                                .child(notice),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-dismiss-rate-limit")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .flex_shrink_0()
+                                        .rounded_sm()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(rgba(0xf5c51828)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(STEAM_STAR_GOLD))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.rate_limit_notice = None;
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
+                    })
+                    // Error Banner (red left accent, wrapping text, dismissible)
                     .when_some(self.error_message.clone(), |el, err| {
                         el.child(
                             div()
+                                .w_full()
                                 .px(px(12.0))
-                                .py(px(7.0))
+                                .py(px(8.0))
                                 .rounded_sm()
                                 .bg(rgb(STEAM_DANGER_BG))
                                 .border_1()
+                                .border_l(px(3.0))
                                 .border_color(rgb(STEAM_DANGER_BORDER))
-                                .text_xs()
-                                .text_color(rgb(0xffd0d0))
-                                .child(err),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .w_0()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(0xffd0d0))
+                                        .child(err),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-dismiss-error")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .flex_shrink_0()
+                                        .rounded_sm()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(rgb(STEAM_DANGER_HOVER)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(0xffb4b4))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.error_message = None;
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
                         )
                     }),
             )
@@ -3729,8 +4030,6 @@ impl WishlistApp {
             opt_best,
             opt_50,
             opt_75,
-            btn_test,
-            test_notif_body,
             sec_sys,
             autostart_lbl,
             autostart_sub,
@@ -3747,8 +4046,6 @@ impl WishlistApp {
                 "Melhor preço",
                 "50% ou mais",
                 "75% ou mais",
-                "Testar",
-                "Notificações ativas! Você será avisado quando os preços caírem.",
                 "SISTEMA",
                 "Iniciar Waitlist ao ligar o computador",
                 "Abre o aplicativo automaticamente no login do sistema.",
@@ -3765,8 +4062,6 @@ impl WishlistApp {
                 "Mejor precio",
                 "50% o más",
                 "75% o más",
-                "Probar",
-                "¡Notificaciones activas! Te avisaremos cuando bajen los precios.",
                 "SISTEMA",
                 "Iniciar Waitlist al encender el equipo",
                 "Abre la aplicación automáticamente al iniciar sesión.",
@@ -3783,8 +4078,6 @@ impl WishlistApp {
                 "最安値",
                 "50%オフ以上",
                 "75%オフ以上",
-                "テスト",
-                "通知が有効です！値下がり時にお知らせします。",
                 "システム",
                 "PC起動時にWaitlistを自動起動",
                 "ログイン時にアプリを自動で開きます。",
@@ -3801,8 +4094,6 @@ impl WishlistApp {
                 "Best price",
                 "50% or more",
                 "75% or more",
-                "Test",
-                "Notifications active! You'll be alerted when prices drop.",
                 "SYSTEM",
                 "Launch Waitlist at login",
                 "Automatically start Waitlist when you turn on your computer.",
@@ -3900,40 +4191,10 @@ impl WishlistApp {
                                         .gap(px(10.0))
                                         .child(
                                             div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(STEAM_BLUE))
-                                                        .child(sec_notif),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("btn-test-notif")
-                                                        .px(px(10.0))
-                                                        .py(px(3.0))
-                                                        .rounded_sm()
-                                                        .bg(rgb(STEAM_BTN_SEC))
-                                                        .hover(|s| {
-                                                            s.bg(rgb(STEAM_BTN_SEC_HOVER))
-                                                                .text_color(rgb(STEAM_TEXT))
-                                                        })
-                                                        .cursor_pointer()
-                                                        .text_xs()
-                                                        .text_color(rgb(STEAM_TEXT_SEC))
-                                                        .on_click(move |_ev, _w, cx| {
-                                                            cx.stop_propagation();
-                                                            system::send_notification(
-                                                                "Waitlist",
-                                                                test_notif_body,
-                                                            );
-                                                        })
-                                                        .child(btn_test),
-                                                ),
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(STEAM_BLUE))
+                                                .child(sec_notif),
                                         )
                                         // Master Notifications Toggle Switch (uniform with System toggle)
                                         .child(
@@ -6202,40 +6463,57 @@ impl WishlistApp {
                             .justify_between()
                             .gap(px(10.0))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .when_some(historical_low, |el, hist| {
-                                        el.child(
+                                div().flex_1().min_w_0().child(if let Some(hist) = historical_low {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
                                             div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(1.0))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(STEAM_TEXT_MUTED))
-                                                        .child(record_lbl),
-                                                )
-                                                .child(marquee_text(
-                                                    hist,
-                                                    px(12.0),
-                                                    px(16.0),
-                                                    FontWeight::MEDIUM,
-                                                    if is_best_ever {
-                                                        STEAM_BLUE
-                                                    } else {
-                                                        STEAM_TEXT_SEC
-                                                    },
-                                                    if is_best_ever {
-                                                        0x13293d
-                                                    } else {
-                                                        STEAM_CARD_BG
-                                                    },
-                                                )),
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                .child(record_lbl),
                                         )
-                                    }),
+                                        .child(marquee_text(
+                                            hist,
+                                            px(12.0),
+                                            px(16.0),
+                                            FontWeight::MEDIUM,
+                                            if is_best_ever {
+                                                STEAM_BLUE
+                                            } else {
+                                                STEAM_TEXT_SEC
+                                            },
+                                            if is_best_ever { 0x13293d } else { STEAM_CARD_BG },
+                                        ))
+                                        .into_any_element()
+                                } else if self.is_syncing
+                                    && !game.price.is_free
+                                    && game.price.base_cents.is_some()
+                                    && game.price.historical_checked_at.is_none()
+                                {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(STEAM_TEXT_MUTED))
+                                                .child(record_lbl),
+                                        )
+                                        .child(shimmer_block(
+                                            SharedString::from(format!("skel-rec-{}", appid)),
+                                            px(108.0).into(),
+                                            px(12.0),
+                                            true,
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
                             )
                             .child(steam_price_widget),
                     ),

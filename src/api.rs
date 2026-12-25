@@ -419,9 +419,6 @@ fn clean_title_for_search(title: &str) -> String {
 struct CheapSharkSearchItem {
     #[serde(rename = "gameID")]
     game_id: Option<String>,
-    #[serde(rename = "cheapestPriceEver")]
-    cheapest_price_ever: Option<CheapSharkCheapestEver>,
-    cheapest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -444,49 +441,41 @@ struct CheapSharkCheapestEver {
     date: i64,
 }
 
-/// Calls a CheapShark JSON endpoint with automatic backoff/retry on HTTP 429 (rate limit)
-/// or transient network errors. Returns `Err` if rate-limited/network failed after retries
-/// so callers know whether to retry later vs apply a 24h cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheapSharkErr {
+    RateLimited,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheapSharkLookup {
+    Found(HistoricalLowInfo),
+    NotFound,
+    RateLimited,
+    Error,
+}
+
+/// Fast non-blocking CheapShark GET helper: detects HTTP 429 immediately so the
+/// caller's circuit breaker can pause cleanly without stalling the UI for 10+ seconds per game.
 fn cheapshark_get_json<T: serde::de::DeserializeOwned>(
     agent: &ureq::Agent,
     url: &str,
-) -> Result<T> {
-    let mut last_err = anyhow!("Falha ao consultar CheapShark");
-    for attempt in 0..3u64 {
-        match agent.get(url).call() {
-            Ok(resp) => {
-                return resp
-                    .into_json::<T>()
-                    .context("JSON inválido retornado pela CheapShark");
-            }
-            Err(ureq::Error::Status(429, resp)) => {
-                let wait_secs = resp
-                    .header("Retry-After")
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map(|s| s.clamp(1, 10))
-                    .unwrap_or_else(|| 2 * (attempt + 1));
-                last_err = anyhow!("CheapShark rate limit (429)");
-                std::thread::sleep(Duration::from_secs(wait_secs));
-            }
-            Err(ureq::Error::Status(code, _)) if code >= 500 => {
-                last_err = anyhow!("CheapShark erro HTTP {}", code);
-                std::thread::sleep(Duration::from_millis(800 * (attempt + 1)));
-            }
-            Err(ureq::Error::Transport(err)) => {
-                last_err = anyhow!("CheapShark erro de rede: {}", err);
-                std::thread::sleep(Duration::from_millis(800 * (attempt + 1)));
-            }
-            Err(err) => return Err(anyhow!("CheapShark erro: {}", err)),
-        }
+) -> std::result::Result<T, CheapSharkErr> {
+    match agent.get(url).call() {
+        Ok(resp) => resp
+            .into_json::<T>()
+            .map_err(|_| CheapSharkErr::Other),
+        Err(ureq::Error::Status(429, _)) => Err(CheapSharkErr::RateLimited),
+        Err(_) => Err(CheapSharkErr::Other),
     }
-    Err(last_err)
 }
 
-/// Fetches historical low price from the free CheapShark API
-/// (by Steam AppID, then falling back to cleaned title without ™/®/©),
-/// with automatic retry on HTTP 429 rate-limits.
-/// Returns `Ok(None)` only when CheapShark responded cleanly with no match.
-pub fn fetch_historical_low(appid: u64, game_title: Option<&str>) -> Result<Option<HistoricalLowInfo>> {
+/// Step 1 of CheapShark lookup: resolves a Steam AppID (or cleaned title fallback)
+/// to a CheapShark `gameID`.
+pub fn lookup_cheapshark_game_id(
+    appid: u64,
+    game_title: Option<&str>,
+) -> std::result::Result<Option<String>, CheapSharkErr> {
     let agent = http_agent();
     let search_url = format!(
         "https://www.cheapshark.com/api/1.0/games?steamAppID={}",
@@ -495,7 +484,6 @@ pub fn fetch_historical_low(appid: u64, game_title: Option<&str>) -> Result<Opti
 
     let mut items: Vec<CheapSharkSearchItem> = cheapshark_get_json(&agent, &search_url)?;
 
-    // Fallback: search by cleaned title (stripping ™ / ® / ©) on CheapShark
     if items.is_empty() {
         if let Some(title) = game_title {
             let cleaned = clean_title_for_search(title);
@@ -509,60 +497,74 @@ pub fn fetch_historical_low(appid: u64, game_title: Option<&str>) -> Result<Opti
         }
     }
 
-    let Some(first) = items.into_iter().next() else {
-        return Ok(None);
+    Ok(items.into_iter().next().and_then(|item| item.game_id))
+}
+
+fn parse_cheapshark_lookup(detail: CheapSharkGameLookup) -> Option<HistoricalLowInfo> {
+    let ever = detail.cheapest_price_ever?;
+    let price_usd = ever.price.parse::<f64>().ok()?;
+    let retail_usd = detail
+        .deals
+        .iter()
+        .filter_map(|d| d.retail_price.as_deref()?.parse::<f64>().ok())
+        .find(|&p| p > 0.0);
+
+    let max_discount_percent = retail_usd.and_then(|retail| {
+        if retail > 0.0 && price_usd <= retail {
+            let pct = ((1.0 - (price_usd / retail)) * 100.0).round() as u32;
+            Some(pct.min(100))
+        } else {
+            None
+        }
+    });
+
+    Some(HistoricalLowInfo {
+        price_usd: Some(price_usd),
+        max_discount_percent,
+        date: Some(ever.date),
+    })
+}
+
+/// Step 2 of CheapShark lookup: fetches historical lows for up to 25 CheapShark `gameID`s
+/// in ONE single HTTP request (`?ids=id1,id2,...`), drastically reducing rate-limit pressure.
+pub fn fetch_cheapshark_batch_details(
+    game_ids: &[String],
+) -> std::result::Result<HashMap<String, HistoricalLowInfo>, CheapSharkErr> {
+    if game_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let agent = http_agent();
+    let joined = game_ids.join(",");
+    let url = format!("https://www.cheapshark.com/api/1.0/games?ids={}", joined);
+    let raw_map: HashMap<String, CheapSharkGameLookup> = cheapshark_get_json(&agent, &url)?;
+
+    let mut out = HashMap::with_capacity(raw_map.len());
+    for (gid, detail) in raw_map {
+        if let Some(info) = parse_cheapshark_lookup(detail) {
+            out.insert(gid, info);
+        }
+    }
+    Ok(out)
+}
+
+/// Single-game convenience helper (used when adding an individual game).
+pub fn fetch_historical_low(appid: u64, game_title: Option<&str>) -> CheapSharkLookup {
+    let game_id = match lookup_cheapshark_game_id(appid, game_title) {
+        Ok(Some(id)) => id,
+        Ok(None) => return CheapSharkLookup::NotFound,
+        Err(CheapSharkErr::RateLimited) => return CheapSharkLookup::RateLimited,
+        Err(CheapSharkErr::Other) => return CheapSharkLookup::Error,
     };
 
-    if let Some(game_id) = first.game_id {
-        let detail_url = format!("https://www.cheapshark.com/api/1.0/games?id={}", game_id);
-        let detail: CheapSharkGameLookup = cheapshark_get_json(&agent, &detail_url)?;
-        if let Some(ever) = detail.cheapest_price_ever {
-            if let Ok(price_usd) = ever.price.parse::<f64>() {
-                let retail_usd = detail
-                    .deals
-                    .iter()
-                    .filter_map(|d| d.retail_price.as_deref()?.parse::<f64>().ok())
-                    .find(|&p| p > 0.0);
-
-                let max_discount_percent = retail_usd.and_then(|retail| {
-                    if retail > 0.0 && price_usd <= retail {
-                        let pct = ((1.0 - (price_usd / retail)) * 100.0).round() as u32;
-                        Some(pct.min(100))
-                    } else {
-                        None
-                    }
-                });
-
-                return Ok(Some(HistoricalLowInfo {
-                    price_usd: Some(price_usd),
-                    max_discount_percent,
-                    date: Some(ever.date),
-                }));
-            }
-        }
+    match fetch_cheapshark_batch_details(&[game_id.clone()]) {
+        Ok(mut map) => match map.remove(&game_id) {
+            Some(info) => CheapSharkLookup::Found(info),
+            None => CheapSharkLookup::NotFound,
+        },
+        Err(CheapSharkErr::RateLimited) => CheapSharkLookup::RateLimited,
+        Err(CheapSharkErr::Other) => CheapSharkLookup::Error,
     }
-
-    if let Some(ever) = first.cheapest_price_ever {
-        if let Ok(price_usd) = ever.price.parse::<f64>() {
-            return Ok(Some(HistoricalLowInfo {
-                price_usd: Some(price_usd),
-                max_discount_percent: None,
-                date: Some(ever.date),
-            }));
-        }
-    }
-
-    if let Some(cheapest) = first.cheapest {
-        if let Ok(price_usd) = cheapest.parse::<f64>() {
-            return Ok(Some(HistoricalLowInfo {
-                price_usd: Some(price_usd),
-                max_discount_percent: None,
-                date: None,
-            }));
-        }
-    }
-
-    Ok(None)
 }
 
 #[derive(Debug, Deserialize)]
