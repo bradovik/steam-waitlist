@@ -35,10 +35,17 @@ jobs:
             target="${pair##*:}"
             echo "=== Building macOS $arch ($target) ==="
             cargo bundle --release --target "$target"
-            if [ -f "target/$target/release/bundle/dmg/Waitlist.dmg" ]; then
-              cp "target/$target/release/bundle/dmg/Waitlist.dmg" "dist/Waitlist-macos-$arch.dmg"
-            fi
-            (cd "target/$target/release/bundle/osx" && zip -r "../../../../../dist/Waitlist-macos-$arch.zip" Waitlist.app)
+            app_path="target/$target/release/bundle/osx/Waitlist.app"
+            codesign --force --deep --sign - "$app_path"
+
+            dmg_stage="target/$target/dmg-stage"
+            rm -rf "$dmg_stage"
+            mkdir -p "$dmg_stage"
+            ditto "$app_path" "$dmg_stage/Waitlist.app"
+            ln -s /Applications "$dmg_stage/Applications"
+            hdiutil create -volname "Waitlist" -srcfolder "$dmg_stage" -ov -format UDZO "dist/Waitlist-macos-$arch.dmg"
+
+            ditto -c -k --keepParent "$app_path" "dist/Waitlist-macos-$arch.zip"
           done
 
       - name: Upload macOS artifacts

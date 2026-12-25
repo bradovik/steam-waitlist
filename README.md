@@ -63,7 +63,7 @@ Grab the latest prebuilt release for your platform from the [**Releases**](https
 | **Windows** | x64 | `Waitlist-windows-x64.zip` |
 | **Linux** | x64 | `Waitlist-linux-x64.tar.gz` |
 
-> **macOS Gatekeeper note:** Because this is a free open-source release without a paid Apple Developer certificate, macOS may show an *"unidentified developer"* warning on first launch. To clear it after moving `Waitlist.app` to `/Applications`, run:
+> **macOS Gatekeeper note:** Because this is a free open-source release without a paid Apple Developer certificate, macOS may block the first launch (*"Apple could not verify..."*). After dragging `Waitlist.app` to `/Applications`, either open **System Settings → Privacy & Security → Open Anyway**, or run:
 > ```bash
 > xattr -cr /Applications/Waitlist.app
 > ```
